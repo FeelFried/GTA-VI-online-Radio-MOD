@@ -36,6 +36,14 @@ void yt_start(LogFn log, const YtConfig& cfg, std::vector<std::string> urls,
 void yt_stop();
 
 bool yt_tools_ready();
+
+// ---- ffmpeg alone, for internet radio streams that aren't MP3 (AAC, OGG/Opus, HLS) ----------------
+// Sets the tools folder (plugins\gta6-custom-radio\tools). Safe to call before / without yt_start.
+void ff_init(LogFn log, const std::wstring& dir, bool auto_download);
+// true when tools\ffmpeg.exe is there. Otherwise starts downloading it in the background (once;
+// only ffmpeg, about 100 MB) when auto download is on, and returns false until it's ready.
+bool ff_ready();
+void ff_stop();
 // A finished cached copy of the song, if there is one.
 bool yt_cached(const std::string& id, std::wstring& path);
 // The song's direct audio URL (runs yt-dlp; takes a few seconds). Empty on failure.
@@ -48,12 +56,20 @@ class PcmProcess {
 public:
     ~PcmProcess() { stop(); }
     bool start(const std::string& input, double start_seconds, bool is_url);
+    // ffmpeg reading the compressed audio from its stdin (fed with write()) instead of a file / URL.
+    bool start_fed();
+    bool write(const void* data, size_t bytes);   // false = ffmpeg is gone
     size_t read(int16_t* out, size_t frames);   // 0 = ended / failed
+    // Non-blocking: bytes of PCM waiting on the pipe, -1 = ffmpeg ended / pipe closed.
+    long long available();
+    size_t read_bytes(void* out, size_t bytes);   // reads at most what available() reported
+    void kill();   // ends ffmpeg but keeps the handles (so another thread's write() fails cleanly)
     void stop();
 
 private:
     void* proc_ = nullptr;
     void* pipe_ = nullptr;
+    void* in_ = nullptr;   // ffmpeg's stdin (start_fed only)
 };
 
 } // namespace fm

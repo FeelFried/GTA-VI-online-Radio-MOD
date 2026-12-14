@@ -15,6 +15,11 @@ bool wheel_custom_on_wheel();
 void wheel_set_icon_slot(int slot);
 // Empty the clone's copied track lists so the game plays nothing on Custom (default on).
 void wheel_set_silence(bool on);
+// World mix: the game genre Custom carries ("hip_hop", "country", ...; "none" = no genre, so only the
+// player ever tunes to it). Set before wheel_inject.
+void wheel_set_world_genre(const char* name);
+// Puts Custom's genre back if the game changed it (cheap; the plugin calls it every 2 seconds).
+void wheel_keep_genre(LogFn log);
 // Text label for Custom's name on the wheel.
 void wheel_set_label(uint32_t label);
 bool wheel_custom_is_current();

@@ -21,6 +21,7 @@
 
 #include "wheel_inject.hpp"
 #include "wheel_probe.hpp"
+#include "world_mix.hpp"
 
 #include <windows.h>
 
@@ -47,6 +48,17 @@ int g_icon_slot = 0;
 uint32_t g_label = 0xFD094486u;   // text label for Custom's name (set by the plugin)
 uint8_t* g_tab = nullptr;
 bool g_silence = true;
+
+// World mix: the genre Custom carries, so passing cars and world radios can pick it (see
+// wheel_set_world_genre). Station +0x380 points at the station's genre object (game metadata type
+// 0x15: header "15 xx aa aa aa 00 00 00", name hash joaat("RADIO_GENRE_<name>") at +8). Every
+// genre-based pick in the game (a driver's taste, a shop's or bar's genre list) compares this
+// pointer, so while it is empty the game never chooses Custom by itself.
+constexpr uint32_t ST_GENRE = 0x380;
+std::string g_genre_name;         // as written in radio.ini ("" = none)
+uint64_t g_genre_want = 0;        // genre object Custom should carry (0 = none)
+uint64_t g_tpl_genre = 0;         // the template station's own genre object (a known good one)
+bool g_genre_resolved = false;
 
 bool rd(uintptr_t a, void* out, size_t n)
 {
@@ -79,6 +91,73 @@ void hexdump(LogFn L, const char* tag, uintptr_t a, size_t n)
         for (int i = 0; i < 32; ++i) k += snprintf(line + k, sizeof line - k, i % 8 ? "%02x" : " %02x", b[i]);
         L("%s", line);
     }
+}
+
+bool is_genre_obj(uint64_t p)
+{
+    uint8_t h[8];
+    return rd((uintptr_t)p, h, 8) && h[0] == 0x15 && h[2] == 0xAA && h[3] == 0xAA && h[4] == 0xAA &&
+           h[5] == 0 && h[6] == 0 && h[7] == 0;
+}
+
+// A genre object the game is using, to search the others from: they all sit together in the game's
+// radio data (about 1.5 KB for the 79 genres of 1.0.2.1).
+uint64_t known_genre()
+{
+    if (is_genre_obj(g_tpl_genre)) return g_tpl_genre;
+    const uint32_t wheel = g_obj ? rd32(g_obj + O_WHEEL) : 0;
+    for (uint32_t i = 0; i < wheel && i < 64; ++i) {
+        const uint64_t s = rq(g_obj + O_LIST + 8ull * i);
+        if (s && s != (uint64_t)(uintptr_t)g_clone && is_genre_obj(rq((uintptr_t)s + ST_GENRE)))
+            return rq((uintptr_t)s + ST_GENRE);
+    }
+    return 0;
+}
+
+// The genre object with this name hash, searched near a known one.
+uint64_t find_genre(uint64_t from, uint32_t hash)
+{
+    constexpr uint64_t kSpan = 0x4000;
+    static uint8_t buf[2 * kSpan + 16];
+    const uint64_t lo = (from - kSpan) & ~0xFFFull;
+    const size_t n = sizeof buf - 16;
+    for (size_t off = 0; off < n; off += 0x1000)   // page by page: an unreadable page stays zero
+        if (!rd((uintptr_t)(lo + off), buf + off, 0x1000)) memset(buf + off, 0, 0x1000);
+    memset(buf + n, 0, 16);
+    for (size_t i = 0; i + 12 <= n; ++i) {
+        if (buf[i] != 0x15 || buf[i + 2] != 0xAA || buf[i + 3] != 0xAA || buf[i + 4] != 0xAA ||
+            buf[i + 5] || buf[i + 6] || buf[i + 7])
+            continue;
+        uint32_t h;
+        memcpy(&h, buf + i + 8, 4);
+        if (h == hash) return lo + i;
+    }
+    return 0;
+}
+
+void resolve_genre(LogFn L)
+{
+    g_genre_resolved = true;
+    g_genre_want = 0;
+    std::string name;
+    for (char ch : g_genre_name) name += (ch >= 'A' && ch <= 'Z') ? char(ch - 'A' + 'a') : ch;
+    if (name.empty() || name == "none" || name == "off" || name == "0") {
+        L("world mix: Custom has no genre (world_genre=none)");
+        return;
+    }
+    if (name == "any") {
+        L("world mix: Custom has no genre of its own (world_genre=any): world_share decides how often");
+        return;
+    }
+    const uint64_t from = known_genre();
+    if (!from) { L("world mix: no station genre found to start from; Custom stays out of the mix"); return; }
+    g_genre_want = find_genre(from, world_genre_hash(name.c_str()));
+    if (g_genre_want)
+        L("world mix: Custom has the genre '%s': cars and world radios that like it may play Custom",
+          name.c_str());
+    else
+        L("world mix: the game has no genre '%s' (see the list in radio.ini); Custom stays out of the mix",
+          name.c_str());
 }
 
 bool find_object(LogFn L)
@@ -181,7 +260,9 @@ bool build_clone(LogFn L, uintptr_t tpl)
     put32(0x120, 10); put64(0x124, 0); put32(0x12C, 0);
     put64(0x330, 0xFFFFFFFFull); put32(0x338, 0); put64(0x340, 0x7F); put64(0x348, 0x7F);
     memset(g_clone + 0x350, 0, 0x10);
+    memcpy(&g_tpl_genre, g_clone + ST_GENRE, 8);      // the template's genre, before it is cleared
     memset(g_clone + 0x368, 0, 0x38);                 // playback state after the asset pointer
+                                                      // (the genre at +0x380 too: set again below)
     put64(0x3A0, 0xBFF0000000000000ull);              // -1.0
     memset(g_clone + 0x3E7, 0, 0x60A - 0x3E7);
     put32(0x61C, 0xFFFFFFFFu);                        // no physical slot
@@ -210,10 +291,30 @@ bool build_clone(LogFn L, uintptr_t tpl)
     L("wheel: clone %p from template %llx (%d self-pointers rebased, asset %u bytes)", g_clone,
       (unsigned long long)tpl, rebased, alen);
     g_built = true;
+    resolve_genre(L);
+    memcpy(g_clone + ST_GENRE, &g_genre_want, 8);
     return true;
 }
 
 } // namespace
+
+void wheel_set_world_genre(const char* name)
+{
+    g_genre_name = name ? name : "";
+    g_genre_want = 0;
+    g_genre_resolved = false;
+}
+
+void wheel_keep_genre(LogFn L)
+{
+    if (!g_built) return;
+    if (!g_genre_resolved) resolve_genre(L);
+    uint64_t cur = 0;
+    if (!rd((uintptr_t)g_clone + ST_GENRE, &cur, 8) || cur == g_genre_want) return;
+    wr((uintptr_t)g_clone + ST_GENRE, &g_genre_want, 8);
+    static int s_said = 0;
+    if (s_said++ < 3) L("world mix: the game changed Custom's genre (%llx); set back", (unsigned long long)cur);
+}
 
 void wheel_set_icon_slot(int slot) { g_icon_slot = slot; }
 void wheel_set_silence(bool on) { g_silence = on; }

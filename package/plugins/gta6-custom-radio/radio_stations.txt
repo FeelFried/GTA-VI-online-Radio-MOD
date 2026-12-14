@@ -1,0 +1,27 @@
+# GTA6 Custom Radio - internet radio stations
+#
+# One station per line: a name, '=', and the station's stream link. Each station becomes a music
+# source on the Custom station (switch with the source button shown in the controls box while the
+# radio wheel is open, or Page Down). A link alone works too (the name is then "Radio 1", ...).
+#
+# Use the direct stream link (Icecast / Shoutcast, http or https, any port), or a .m3u / .pls /
+# .m3u8 playlist link. MP3 streams play right away; AAC, OGG/Opus and HLS streams need ffmpeg,
+# which the mod downloads once by itself (see radio_auto_download in radio.ini).
+# The song title the station sends shows on the radio wheel.
+#
+# Name and logo: while a station plays, Custom takes its name on the wheel. To give it a logo,
+# add | and a picture in this folder after the link (PNG, JPG, ...; square, best 256x256):
+#   Dorognoe Radio=https://dorognoe.hostingradio.ru:8000/dorognoe?142a727a | dorognoe.png
+#
+# Playlists: a line with just a .m3u / .m3u8 / .pls file in this folder (or a full path) adds every
+# station in it, named as in the playlist:
+#   my stations.m3u
+# A playlist link (http...m3u / .pls) on a Name= line plays the first stream in it.
+#
+# Remove the # in front of a line to use it. Lines starting with # are ignored.
+# Save the file and the change applies in game within a couple of seconds (no restart needed):
+# new stations are added, changed links reconnect, removed ones go away.
+#
+Dorognoe Radio=https://dorognoe.hostingradio.ru:8000/dorognoe?142a727a
+#SomaFM Groove Salad=https://ice2.somafm.com/groovesalad-128-mp3
+

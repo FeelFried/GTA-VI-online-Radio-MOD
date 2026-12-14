@@ -4,8 +4,12 @@ GTA6 CUSTOM RADIO
 
 Your own radio station on GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
 
+THIS BUILD PLAYS INTERNET RADIO ONLY: Custom's sources are the stations in radio_stations.txt.
+Local Music (the music folder), Spotify, Apple Music and YouTube links are not used, and the
+sections about them below don't apply.
+
 GTA6 Custom Radio adds a Custom station to the radio wheel. On it you can play your own music
-(MP3, FLAC, WAV, OGG), YouTube / YouTube Music playlists, or Spotify (desktop app or web player)
+(MP3, FLAC, WAV, OGG), internet radio stations, YouTube / YouTube Music playlists, or Spotify (desktop app or web player)
 while you drive. Custom has its own name on the wheel. By default it uses the game's own
 sound engine, so it sounds like a car radio, and speakers in the world can play it too.
 
@@ -44,7 +48,7 @@ INSTALL
 3. Start the game, get in a car, open the radio wheel and pick the new station.
 
 Updating: replace gta6-custom-radio.asi and copy custom-index.lsix and dj-index.lsix
-to plugins\gta6-custom-radio\ next to radio.ini. Keep your settings, music and YouTube links.
+to plugins\gta6-custom-radio\ next to radio.ini. Keep your settings, music, radio stations and YouTube links.
 New settings are appended to your radio.ini automatically.
 
 Coming from the earlier test version (gta6-fm.asi): delete plugins\gta6-fm.asi. The first
@@ -104,8 +108,8 @@ down, 5 at a time (hold to keep going). It works on every station:
 Volume uses Y / B because A on the radio wheel is the game's own "Turn Off" button. Both volumes
 go back to their starting values (volume and game_radio_volume) when the game restarts.
 
-Music sources: Custom can play from several sources: Local Music (your files), Spotify, and one
-source for each YouTube link. With the radio wheel open on Custom, press X to go to the next one;
+Music sources: Custom can play from several sources: Local Music (your files), Spotify, one
+source for each internet radio station and one for each YouTube link. With the radio wheel open on Custom, press X to go to the next one;
 the source's name shows on screen for a moment. Custom remembers the source you used last, so
 picking Custom on the wheel (or starting the game) goes straight back to it.
 
@@ -158,6 +162,44 @@ Song names come from the files' own tags (ID3 in MP3, Vorbis comments in FLAC an
 in WAV) and show as "Artist - Title". A file without tags shows its file name instead. The song
 playing on Custom is shown on the radio wheel under the station name, on the wheel's own title and
 artist lines like the game's stations (see song_lines), and written to radio.log.
+
+Internet radio
+~~~~~~~~~~~~~~
+
+1. Start the game once; the mod creates plugins\gta6-custom-radio\radio_stations.txt.
+2. Put your stations in it, one per line, as a name, = and the stream link:
+   Dorognoe Radio=https://dorognoe.hostingradio.ru:8000/dorognoe?142a727a
+   (a link alone works too; the source is then called "Radio 1", "Radio 2", ...).
+3. Save it. Each station becomes a music source on Custom. The file is watched while the game
+   runs: saving it again adds, changes or removes stations within a couple of seconds, no
+   restart needed.
+
+Use the station's direct stream link (Icecast / Shoutcast, http or https, any port), or a .m3u,
+.pls or .m3u8 playlist link.
+
+- MP3 streams play straight away, with nothing to download.
+- AAC / AAC+, OGG Vorbis / Opus, FLAC and HLS (.m3u8) streams are decoded by ffmpeg. The first
+  time such a station plays, the mod downloads ffmpeg alone (about 100 MB, once) into
+  plugins\gta6-custom-radio\tools. If you use YouTube, it's already there.
+- The song title the station sends shows on the wheel. Titles in an old code page (common on
+  Russian stations) are converted; set stream_codepage if they still look wrong.
+- Name and logo per station: while a station plays, Custom is named after it on the wheel. Give
+  it a logo by adding | and a picture (same folder; PNG, JPG, ...; square, best 256x256) after
+  the link:  Dorognoe Radio=https://...dorognoe?142a727a | dorognoe.png
+  The game loads Custom's logo only once per start. To make up for it, VISE's overlay
+  (enable_overlay = true in vise.ini) draws the playing station's logo over Custom's tile while
+  the wheel shows Custom (logo_overlay). Adjust logo_x, logo_y and logo_size if it doesn't sit
+  exactly on the tile. radio_names=0 keeps Custom's own name and logo.
+- Loudness: every station is brought to the same, normal music level (radio_level);
+  radio_boost makes radio louder or quieter on top. Custom's own volume (volume, or Y / B on the
+  wheel) still applies; 35, the default, is quite low.
+- Playlists: a line with just a .m3u, .m3u8 or .pls file (same folder, or a full path) adds
+  every station in it, named as in the playlist. tvg-logo="name.png" pointing to a picture in
+  the folder gives that station a logo. A playlist link on a Name= line plays its first stream.
+- Switching stations in game: while a radio station plays, the next / previous song buttons
+  (RB + A / RB + B, End / Home) go to the next / previous radio station, skipping your other
+  sources. The source button (X on the wheel, Page Down / Page Up) steps through every source.
+- A live station can't be scrubbed and has no length, so the progress bar stays hidden. If the stream drops, the mod reconnects.
 
 YouTube and YouTube Music
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -305,9 +347,23 @@ General
       In wheel mode, 1 uses the game's sound engine and needs custom-index.lsix.
       0 uses the mod's own player, including the outside-car and spatial settings.
 
+  decoder_redirect   (default: 0)
+      1 if, with game_sound=1, Custom plays the game's own song instead of yours on your runner
+      (radio.log says "written over"): the game's decoder then can't write over your music.
+
   music_boost   (default: 6)
       Extra loudness in dB for Custom through the game's sound (game_sound=1). A limiter
       keeps loud songs from distorting. 0 = none.
+
+  world_genre   (default: any)
+      With game_sound=1, passing cars and world radios (shops, bars, parked cars) play Custom
+      too. any = whatever their taste, world_share percent of the time. A genre (for example
+      modern_hip_hop) = only those whose taste suits it. none = never. The genres are listed
+      in radio.ini.
+
+  world_share   (default: 10)
+      With world_genre=any, percent of the stations picked for cars and places that become
+      Custom (0-100). Places and cars set to one fixed station keep it.
 
   play_from_radios, radio_range, radio_volume   (defaults: 1, 15, 0.8)
       With game_sound=0, play from world radios tuned to Custom. Range is in metres and
@@ -383,8 +439,8 @@ Radio wheel
   vol_bar_seconds   (default: 2)
       How long the volume bar stays after the last press before it fades.
 
-Music sources, YouTube and Spotify
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Music sources, radio, YouTube and Spotify
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
   pad_wheel_source   (default: X)
       Next source while the radio wheel or speaker menu shows Custom (X / Square by default).
@@ -404,6 +460,29 @@ Music sources, YouTube and Spotify
 
   youtube_cache_mb   (default: 2048)
       Size of the YouTube song cache in MB (0 = no cache).
+
+  radio_auto_download   (default: 1)
+      1 = download ffmpeg when an internet radio station isn't MP3. 0 = put ffmpeg.exe in the
+      tools folder yourself (MP3 stations play either way).
+
+  radio_names   (default: 1)
+      1 = Custom takes the playing radio station's name (and logo, if given) on the wheel.
+
+  logo_overlay   (default: 1)
+      1 = draw the playing station's logo over Custom's wheel tile (needs VISE's overlay).
+
+  logo_x, logo_y, logo_size   (default: 0.5, 0.0837, 0.1)
+      Centre and height of Custom's tile, as fractions of the game picture.
+
+  radio_level   (default: 1)
+      1 = bring every internet radio station to the same, normal music level.
+
+  radio_boost   (default: 0)
+      Extra loudness for internet radio in dB (6 = louder, -3 = quieter).
+
+  stream_codepage   (default: 0)
+      Code page of station song titles that aren't UTF-8. 0 = guess (Cyrillic 1251 or Western
+      1252), or a Windows code page number such as 1251.
 
   spotify   (default: 1)
       1 = add the Spotify source.
@@ -469,8 +548,10 @@ FILES THE MOD WRITES
   Include it when reporting a problem.
 - plugins\gta6-custom-radio\state.ini: remembers whether your last station was Custom, and
   Custom's last music source. Safe to delete.
+- plugins\gta6-custom-radio\radio_stations.txt: your internet radio stations.
 - plugins\gta6-custom-radio\youtube.txt: your YouTube links.
-- plugins\gta6-custom-radio\tools\: yt-dlp, deno and ffmpeg (only if you use YouTube).
+- plugins\gta6-custom-radio\tools\: yt-dlp, deno and ffmpeg (only if you use YouTube; ffmpeg
+  alone for radio stations that aren't MP3).
 - plugins\gta6-custom-radio\cache\: YouTube songs kept after they play. Safe to delete at any time.
 
 KNOWN LIMITATIONS
@@ -502,6 +583,9 @@ TROUBLESHOOTING
   version. With game_sound=0, check that silence_clone=1.
 - The progress bar doesn't show: check that vise.ini has enable_overlay = true. If it shows in
   the wrong place, move it with bar_x and bar_y.
+- A radio station doesn't play: read the lines starting with custom-radio: and radio: in
+  radio.log. Check that the link plays in a browser or VLC; some stations only allow listeners
+  from their own country.
 - YouTube doesn't play: read the lines starting with youtube: in radio.log. Downloading the tools
   needs an internet connection the first time; if a song can't be found, yt-dlp may need an
   update (keep youtube_auto_update=1).
@@ -528,6 +612,8 @@ TECHNICAL NOTES
 - Spotify is controlled through Windows' media controls. When the game runner doesn't allow those
   inside the game, the mod runs that part in a small helper (rundll32 with the plugin file) that
   ends with the game.
+- Internet radio: MP3 streams are decoded inside the plugin; other formats are piped through
+  ffmpeg (song titles still come from the station's ICY metadata).
 - YouTube: yt-dlp finds each song's audio, ffmpeg decodes it, and the mod plays it like your own
   files. The tools are downloaded from their official releases, not shipped with the mod.
 - Custom is a copy of a station in the mod's own memory. Game-audio mode keeps the copy's songs
