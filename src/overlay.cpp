@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <psapi.h>
+#include <wincodec.h>
 #include <d3d11.h>
 #include <dxgi.h>
 
@@ -48,7 +49,8 @@ struct UiBridge {
     void* push_color; void* pop_color;
     void(__cdecl* draw_rect)(void*, float, float, float, float, float, float, float, float, float);
     void(__cdecl* draw_text)(void*, float, float, const char*, float, float, float, float);
-    void* draw_line; void* draw_image;
+    void* draw_line;
+    int(__cdecl* draw_image)(void*, const char*, float, float, float, float, float, float, float, float);
     uint32_t(__cdecl* load_font)(void*, const char*, float);
     void* push_font; void* pop_font;
     void(__cdecl* measure_text)(void*, const char*, uint32_t, float*, float*);
@@ -178,6 +180,53 @@ SIZE text_extent(HFONT font, const std::string& t)
     return sz;
 }
 
+// A picture file as premultiplied BGRA, scaled to size x size (aspect kept, centred), over a dark square.
+bool load_logo(const std::wstring& path, int size, Canvas& c)
+{
+    IWICImagingFactory* f = nullptr;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    IWICBitmapScaler* sc = nullptr;
+    bool ok = false;
+    UINT w = 0, h = 0;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+        SUCCEEDED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&w, &h)) && w && h &&
+        SUCCEEDED(f->CreateFormatConverter(&conv)) &&
+        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                   WICBitmapPaletteTypeCustom))) {
+        const float k = std::min((float)size / w, (float)size / h);
+        const UINT dw = std::max(1u, (UINT)std::lround(w * k)), dh = std::max(1u, (UINT)std::lround(h * k));
+        if (SUCCEEDED(f->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(conv, dw, dh, WICBitmapInterpolationModeFant))) {
+            std::vector<uint32_t> img((size_t)dw * dh);
+            if (SUCCEEDED(sc->CopyPixels(nullptr, dw * 4, (UINT)(img.size() * 4), reinterpret_cast<BYTE*>(img.data())))) {
+                c.resize(size, size);
+                for (int i = 0; i < size * size; ++i) c.px[i] = 0xFF111012;   // dark, opaque: hides the old logo
+                const int ox = (size - (int)dw) / 2, oy = (size - (int)dh) / 2;
+                for (UINT y = 0; y < dh; ++y)
+                    for (UINT x = 0; x < dw; ++x) {
+                        const uint32_t s = img[(size_t)y * dw + x];
+                        uint32_t& d = c.px[(oy + y) * size + ox + x];
+                        const float a = (s >> 24) / 255.f;
+                        // premultiplied source over the opaque backdrop
+                        const auto ch = [&](int sh) {
+                            return (uint32_t)std::lround(((s >> sh) & 0xFF) + ((d >> sh) & 0xFF) * (1.f - a)) & 0xFF;
+                        };
+                        d = ch(0) | ch(8) << 8 | ch(16) << 16 | 0xFF000000u;
+                    }
+                ok = true;
+            }
+        }
+    }
+    if (sc) sc->Release();
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    if (dec) dec->Release();
+    if (f) f->Release();
+    return ok;
+}
+
 // A see-through, click-through window on top of the game (the bars' fallback when VISE does not draw).
 HWND make_layer_window(const wchar_t* cls)
 {
@@ -272,6 +321,11 @@ void run()
         return;
     }
     if (g_log) g_log("bar: overlay ready");
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);   // pictures (WIC)
+    HWND lgw = make_layer_window(wc.lpszClassName);  // the playing station's logo over Custom's wheel tile
+    Canvas lcanvas;
+    bool lvis = false;
+    std::string lkey, lfailed;
     // Two more windows: the controls box (bottom-left, while the wheel or a speaker menu is open) and the
     // "Source:" note above the song bar after a source change.
     HWND pnl = make_layer_window(wc.lpszClassName), srcw = make_layer_window(wc.lpszClassName);
@@ -372,6 +426,33 @@ void run()
             if (!pvis) {
                 SetWindowPos(pnl, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 pvis = true;
+            }
+        }
+
+        // Logo over Custom's wheel tile (when VISE's overlay doesn't draw it).
+        if (!(ingame && lgw && !s.logo_file.empty())) {
+            if (lvis) { ShowWindow(lgw, SW_HIDE); lvis = false; }
+        } else {
+            const int ls = std::max(16, (int)std::lround(s.logo_size * rc.bottom));
+            const int lx = org.x + (int)std::lround(s.logo_x * rc.right - ls / 2.f);
+            const int ly = org.y + (int)std::lround(s.logo_y * rc.bottom - ls / 2.f);
+            std::string key(s.logo_file.begin(), s.logo_file.end());
+            key += "|" + std::to_string(ls) + "|" + std::to_string(lx) + "," + std::to_string(ly);
+            bool ready = key == lkey;
+            if (!ready) {
+                if (load_logo(s.logo_file, ls, lcanvas)) {
+                    present(lgw, lcanvas, lx, ly);
+                    lkey = key;
+                    ready = true;
+                    if (g_log) g_log("logo: drawn by the plugin's own window at %d,%d size %d", lx - org.x, ly - org.y, ls);
+                } else if (lfailed != key) {
+                    lfailed = key;
+                    if (g_log) g_log("logo: could not read the picture for the plugin's own window");
+                }
+            }
+            if (ready && !lvis) {
+                SetWindowPos(lgw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                lvis = true;
             }
         }
 
@@ -483,6 +564,8 @@ void run()
     canvas.free();
     pcanvas.free();
     scanvas.free();
+    lcanvas.free();
+    if (lgw) DestroyWindow(lgw);
     if (font) DeleteObject(font);
     if (pfont) DeleteObject(pfont);
     if (pnl) DestroyWindow(pnl);
@@ -653,7 +736,15 @@ void bridge_draw(const fm::UiBridge* b)
         src_k = age < 2.5f ? 1.f : std::max(0.f, 1.f - (age - 2.5f) / 0.5f);
     }
     const bool ctl = s.wheel_open && !s.controls.empty();
-    if (!song && vol_k <= 0 && src_k <= 0 && !ctl) return;
+    const bool logo = !s.logo.empty() && b->draw_image;
+    {
+        static bool said_missing = false;
+        if (!s.logo.empty() && !b->draw_image && !said_missing) {
+            said_missing = true;
+            if (fm::g_log) fm::g_log("logo: this VISE version's overlay can't draw pictures (no draw_image); update VISE");
+        }
+    }
+    if (!song && vol_k <= 0 && src_k <= 0 && !ctl && !logo) return;
 
     // VISE's overlay draws in the swap chain's pixels (see install_size_watch); the window when unknown.
     g_sc_game = g_bridge_game;
@@ -669,6 +760,23 @@ void bridge_draw(const fm::UiBridge* b)
             said_h = sh;
             if (fm::g_log)
                 fm::g_log("bar: VISE overlay draws at %.0fx%.0f (game window %ldx%ld)", sw, sh, rc.right, rc.bottom);
+        }
+    }
+    if (logo) {
+        // Over Custom's tile: a dark square first so the game's own (older) logo doesn't show through.
+        const float ls = s.logo_size * sh, lx = s.logo_x * sw - ls / 2, ly = s.logo_y * sh - ls / 2;
+        b->draw_rect(b->ctx, lx, ly, ls, ls, 0.06f, 0.06f, 0.07f, 1.0f, 0);
+        static std::string failed, drawn;
+        const bool ok = b->draw_image(b->ctx, s.logo.c_str(), lx, ly, ls, ls, 1, 1, 1, 1) != 0;
+        if (!ok && failed != s.logo) {
+            failed = s.logo;
+            if (fm::g_log)
+                fm::g_log("logo: VISE's overlay could not draw %s (it reads pictures from its scripts folder only)",
+                          s.logo.c_str());
+        }
+        if (ok && drawn != s.logo) {
+            drawn = s.logo;
+            if (fm::g_log) fm::g_log("logo: overlay drew %s at %.0f,%.0f size %.0f (picture %.0fx%.0f)", s.logo.c_str(), lx, ly, ls, sw, sh);
         }
     }
     const float bx = s.x * sw, by = s.y * sh, bw = s.w * sw, bh = std::max(3.f, s.h * sh);

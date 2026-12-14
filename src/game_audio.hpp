@@ -41,5 +41,8 @@ void game_audio_set_custom_playing(bool on);
 bool game_audio_custom_heard(unsigned ms);
 // For the log: streams replaced and packets of Custom's song that went through unchanged.
 void game_audio_stats(long long* replaced, long long* missed);
+// decoder_redirect: for Custom's stream the game's decoder writes into a buffer of the plugin's, and
+// your music goes into the game's. For runners whose emulated audio chip decodes after the call returns.
+void game_audio_set_redirect(bool on);
 
 } // namespace fm

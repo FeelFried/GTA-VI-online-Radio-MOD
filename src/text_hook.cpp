@@ -81,6 +81,16 @@ bool write_text(uint8_t* str, const std::string& text)
     return true;
 }
 
+// Labels of other texts (the wheel's own stations, wheel_stations.cpp): each its own text object
+// {vtable, text pointer} switched between two buffers, like Custom's. Open addressing on the label.
+constexpr size_t kExtraSlots = 1024;
+constexpr size_t kExtraBuf = 0x200;
+constexpr size_t kExtraStride = 0x10 + 2 * kExtraBuf;
+uint8_t* g_extra = nullptr;
+std::atomic<uint32_t> g_extra_label[kExtraSlots];
+int g_extra_active[kExtraSlots];
+std::atomic<bool> g_extra_any{false};
+
 // "Open": the radio wheel asks for this prompt every frame while it is on screen (song bar signal).
 constexpr uint32_t kWheelOpenLabel = 0x6CE078BDu;
 std::atomic<unsigned long long> g_open_ms{0};
@@ -94,6 +104,14 @@ void* __fastcall detour(uint32_t dict, uint32_t hash)
     if (g_song_ready.load(std::memory_order_acquire)) {
         for (const SongText& s : g_song) {
             if (hash && hash == s.label.load(std::memory_order_acquire)) return g_mem + s.obj;
+        }
+    }
+    if (hash && g_extra_any.load(std::memory_order_acquire)) {
+        for (size_t step = 0; step < kExtraSlots; ++step) {
+            const size_t at = (hash + step) % kExtraSlots;
+            const uint32_t known = g_extra_label[at].load(std::memory_order_acquire);
+            if (known == hash) return g_extra + at * kExtraStride;
+            if (known == 0) break;
         }
     }
     void* r = g_orig(dict, hash);
@@ -272,6 +290,42 @@ bool text_hook_set_song(const std::string& title, const std::string& artist)
         snprintf(b, sizeof b, "%u%c", id, i == 0 ? 'S' : 'A');
         s.label.store(joaat(b), std::memory_order_release);
     }
+    return true;
+}
+
+bool text_hook_set_label(uint32_t label, const std::string& text)
+{
+    if (!label || !g_fake.load() || !g_kind) return false;
+    if (!g_extra) {
+        g_extra = static_cast<uint8_t*>(VirtualAlloc(nullptr, kExtraSlots * kExtraStride, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!g_extra) return false;
+    }
+    size_t at = kExtraSlots;
+    for (size_t step = 0; step < kExtraSlots; ++step) {
+        const size_t i = (label + step) % kExtraSlots;
+        const uint32_t known = g_extra_label[i].load(std::memory_order_acquire);
+        if (known == label || known == 0) { at = i; break; }
+    }
+    if (at == kExtraSlots) return false;
+    uint8_t* obj = g_extra + at * kExtraStride;
+    uint8_t* buf[2] = {obj + 0x10, obj + 0x10 + kExtraBuf};
+    const bool fresh = g_extra_label[at].load(std::memory_order_acquire) == 0;
+    // In the template's encoding, at most kExtraBuf bytes with its terminator.
+    uint8_t tmp[0x400];
+    if (!write_text(tmp, text)) return false;
+    const int next = fresh ? 0 : g_extra_active[at] ^ 1;
+    memcpy(buf[next], tmp, kExtraBuf);
+    buf[next][kExtraBuf - 1] = 0;
+    buf[next][kExtraBuf - 2] = 0;
+    if (fresh) {
+        memcpy(obj, g_mem, 8);   // the vtable of Custom's object (a copy of a real one)
+        memcpy(obj + 8, &buf[next], 8);
+    } else {
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(obj + 8), (LONG64)(uintptr_t)buf[next]);
+    }
+    g_extra_active[at] = next;
+    if (fresh) g_extra_label[at].store(label, std::memory_order_release);
+    g_extra_any.store(true, std::memory_order_release);
     return true;
 }
 

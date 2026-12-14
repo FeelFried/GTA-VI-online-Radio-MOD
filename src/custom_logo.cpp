@@ -226,7 +226,9 @@ using OpenFileFn = HRESULT (*)(void*, const wchar_t*, const GUID*, void**);
 using CreateQueueFn = HRESULT (*)(void*, const DsQueueDesc*, const GUID*, void**);
 using EnqueueFn = void (*)(void*, const DsRequest*);
 
-std::vector<uint8_t> g_picture;                // the encoded picture; set before the hooks go in
+std::vector<std::vector<uint8_t>> g_pictures;  // the encoded pictures (0 = Custom's own); set before the hooks go in
+std::atomic<int> g_selected{0};                // which one the game gets
+std::atomic<int> g_given{-1};                  // which one it got last (for the log)
 std::atomic<OpenFileFn> g_open_file{nullptr};
 std::atomic<EnqueueFn> g_enqueue{nullptr};
 void** g_open_file_slot = nullptr;
@@ -276,15 +278,18 @@ void hooked_enqueue(void* queue, const DsRequest* request)
     const EnqueueFn next = g_enqueue.load();
     if (!g_seen_read.exchange(true)) g_log("logo: the game's DirectStorage reads now pass through the plugin");
     if (request && request->offset == kLogoOffset) {
-        if (const int how = logo_request(*request)) {
+        const int sel = g_selected.load();
+        const bool have = sel >= 0 && sel < (int)g_pictures.size() && !g_pictures[sel].empty();
+        if (const int how = have ? logo_request(*request) : 0) {
             DsRequest mine = *request;
             mine.options = (request->options & ~kZlib) | kMemorySource;
-            mine.source = g_picture.data();
+            mine.source = g_pictures[sel].data();
             mine.offset = 0;
             mine.source_size = uint32_t(kTexBytes);
             mine.intermediate_size = 0;
-            if (g_swapped.fetch_add(1) < 4)
-                g_log("logo: the game is loading the logo texture; it gets your picture%s",
+            const bool changed = g_given.exchange(sel) != sel;
+            if (g_swapped.fetch_add(1) < 4 || changed)
+                g_log("logo: the game is loading the logo texture; it gets picture %d%s", sel,
                       how == 2 ? " (the pool file was opened before the plugin started; matched by position)" : "");
             next(queue, &mine);
             return;
@@ -395,19 +400,30 @@ void sleep_for(double seconds)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
-void worker(std::wstring path)
+void worker(std::wstring path, std::vector<std::wstring> extra)
 {
     std::string error;
-    g_picture = custom_logo_encode(path, error);
-    if (g_picture.empty()) {
-        g_log("logo: %s; Custom shows the Thrillbilly logo instead", error.c_str());
-        return;
+    g_pictures.clear();
+    g_pictures.push_back(path.empty() ? std::vector<uint8_t>() : custom_logo_encode(path, error));
+    if (!path.empty() && g_pictures[0].empty()) g_log("logo: %s; Custom shows the Thrillbilly logo instead", error.c_str());
+    size_t usable = g_pictures[0].empty() ? 0 : 1;
+    for (const auto& p : extra) {
+        std::string e;
+        g_pictures.push_back(p.empty() ? std::vector<uint8_t>() : custom_logo_encode(p, e));
+        if (!p.empty() && g_pictures.back().empty()) {
+            const int n = WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, nullptr, 0, nullptr, nullptr);
+            std::string s(n > 0 ? n - 1 : 0, '\0');
+            if (n > 0) WideCharToMultiByte(CP_UTF8, 0, p.c_str(), -1, s.data(), n, nullptr, nullptr);
+            g_log("logo: %s: %s", s.c_str(), e.c_str());
+        }
+        if (!g_pictures.back().empty()) ++usable;
     }
+    if (!usable) return;
     // DirectStorage is set up early; give it a minute in case the plugin starts first.
     for (int tries = 0; !g_stop.load(); ++tries) {
         error = install_hooks();
         if (error.empty()) {
-            g_log("logo: your picture is ready (%zu bytes); the game will get it when it loads the logo", g_picture.size());
+            g_log("logo: %zu picture(s) ready; the game gets the current one when it loads the logo", usable);
             return;
         }
         if (tries >= 60) break;
@@ -417,6 +433,11 @@ void worker(std::wstring path)
 }
 
 } // namespace
+
+bool custom_logo_rgba(const std::wstring& image_path, std::vector<uint8_t>& rgba, std::string& error)
+{
+    return load_rgba(image_path, rgba, error);
+}
 
 std::vector<uint8_t> custom_logo_encode(const std::wstring& image_path, std::string& error)
 {
@@ -435,14 +456,18 @@ std::vector<uint8_t> custom_logo_encode(const std::wstring& image_path, std::str
     return tiled;
 }
 
-bool custom_logo_start(LogFn log, const std::wstring& image_path)
+bool custom_logo_start(LogFn log, const std::wstring& image_path, const std::vector<std::wstring>& extra)
 {
     if (g_thread.joinable()) return false;
     g_log = log;
     g_stop = false;
-    g_thread = std::thread(worker, image_path);
+    g_thread = std::thread(worker, image_path, extra);
     return true;
 }
+
+void custom_logo_select(int index) { g_selected = index; }
+
+int custom_logo_given() { return g_given.load(); }
 
 void custom_logo_stop()
 {

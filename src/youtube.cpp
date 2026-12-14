@@ -54,17 +54,23 @@ std::wstring q(const std::wstring& s) { return L"\"" + s + L"\""; }
 
 // ---- processes ------------------------------------------------------------------------------
 // Starts cmd hidden with stdout on a pipe; returns the process and the pipe's read end.
-bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read)
+// With in_write, the process's stdin is a pipe too and its write end comes back there.
+bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read, HANDLE* in_write = nullptr)
 {
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 1 << 20)) return false;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE in_rd = nullptr, in_wr = nullptr;
+    if (in_write) {
+        if (!CreatePipe(&in_rd, &in_wr, &sa, 1 << 16)) { CloseHandle(rd); CloseHandle(wr); return false; }
+        SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0);
+    }
     HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW si{};
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nullptr;
+    si.hStdInput = in_rd;
     si.hStdOutput = wr;
     si.hStdError = nul;
     PROCESS_INFORMATION pi{};
@@ -72,11 +78,13 @@ bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read)
     const BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
                                    nullptr, g_tools.c_str(), &si, &pi);
     CloseHandle(wr);
+    if (in_rd) CloseHandle(in_rd);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); return false; }
+    if (!ok) { CloseHandle(rd); if (in_wr) CloseHandle(in_wr); return false; }
     CloseHandle(pi.hThread);
     proc = pi.hProcess;
     out_read = rd;
+    if (in_write) *in_write = in_wr;
     return true;
 }
 
@@ -227,6 +235,20 @@ bool fetch_from_zip(const std::wstring& url, const std::wstring& exe, const char
     return ok;
 }
 
+// ffmpeg is needed by both YouTube and the internet radio: one download at a time.
+std::mutex g_ff_mu;
+bool g_ff_auto = true;
+std::atomic<bool> g_ff_busy{false};
+std::thread g_ff_thread;
+
+bool fetch_ffmpeg()
+{
+    std::lock_guard<std::mutex> lk(g_ff_mu);
+    if (exists(g_tools + L"\\ffmpeg.exe")) return true;
+    return fetch_from_zip(L"https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+                          L"ffmpeg.exe", "ffmpeg");
+}
+
 bool ensure_tools()
 {
     CreateDirectoryW(g_tools.c_str(), nullptr);
@@ -249,8 +271,7 @@ bool ensure_tools()
         ok &= fetch_from_zip(L"https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
                              L"deno.exe", "deno");
     if (ok && !exists(g_tools + L"\\ffmpeg.exe"))
-        ok &= fetch_from_zip(L"https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-                             L"ffmpeg.exe", "ffmpeg");
+        ok &= fetch_ffmpeg();
     if (ok && had_ytdlp && g_cfg.auto_update) {
         std::string out;
         run(q(g_tools + L"\\yt-dlp.exe") + L" -U", out, 120000);
@@ -504,6 +525,43 @@ void yt_stop()
 
 bool yt_tools_ready() { return g_ready; }
 
+void ff_init(LogFn log, const std::wstring& dir, bool auto_download)
+{
+    if (!g_log) g_log = log;
+    if (g_tools.empty()) g_tools = dir + L"\\tools";
+    g_ff_auto = auto_download;
+}
+
+bool ff_ready()
+{
+    if (g_tools.empty() || g_quit) return false;
+    if (exists(g_tools + L"\\ffmpeg.exe")) return true;
+    if (!g_ff_auto) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            L("radio: this station needs ffmpeg.exe in %s (radio_auto_download is off)", narrow(g_tools).c_str());
+        return false;
+    }
+    if (!g_ff_busy.exchange(true)) {
+        if (g_ff_thread.joinable()) g_ff_thread.join();   // an earlier attempt that failed
+        L("radio: this station isn't MP3: downloading ffmpeg to play it (about 100 MB, once)");
+        g_ff_thread = std::thread([] {
+            CreateDirectoryW(g_tools.c_str(), nullptr);
+            if (!fetch_ffmpeg()) L("radio: could not get ffmpeg; only MP3 stations can play");
+            // Allow another try a minute later, not on every reconnect.
+            for (int i = 0; i < 600 && !g_quit && !exists(g_tools + L"\\ffmpeg.exe"); ++i) Sleep(100);
+            g_ff_busy = false;
+        });
+    }
+    return false;
+}
+
+void ff_stop()
+{
+    g_quit = true;
+    if (g_ff_thread.joinable()) g_ff_thread.join();
+}
+
 bool yt_cached(const std::string& id, std::wstring& path)
 {
     if (id.empty() || g_cache.empty()) return false;
@@ -575,6 +633,51 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_u
     return true;
 }
 
+bool PcmProcess::start_fed()
+{
+    stop();
+    const std::wstring cmd = q(g_tools + L"\\ffmpeg.exe") +
+                             L" -hide_banner -loglevel error -fflags +discardcorrupt -i pipe:0 -vn -f s16le -ac 2 -ar 48000 pipe:1";
+    HANDLE proc, rd, in;
+    if (!spawn(cmd, proc, rd, &in)) return false;
+    proc_ = proc;
+    pipe_ = rd;
+    in_ = in;
+    return true;
+}
+
+bool PcmProcess::write(const void* data, size_t bytes)
+{
+    const char* p = static_cast<const char*>(data);
+    while (in_ && bytes) {
+        DWORD n = 0;
+        if (!WriteFile((HANDLE)in_, p, (DWORD)std::min<size_t>(bytes, 1 << 16), &n, nullptr) || !n) return false;
+        p += n;
+        bytes -= n;
+    }
+    return in_ != nullptr;
+}
+
+long long PcmProcess::available()
+{
+    if (!pipe_) return -1;
+    DWORD avail = 0;
+    if (!PeekNamedPipe((HANDLE)pipe_, nullptr, 0, nullptr, &avail, nullptr)) return -1;
+    return avail;
+}
+
+size_t PcmProcess::read_bytes(void* out, size_t bytes)
+{
+    DWORD n = 0;
+    if (!pipe_ || !bytes || !ReadFile((HANDLE)pipe_, out, (DWORD)bytes, &n, nullptr)) return 0;
+    return n;
+}
+
+void PcmProcess::kill()
+{
+    if (proc_) TerminateProcess((HANDLE)proc_, 0);
+}
+
 size_t PcmProcess::read(int16_t* out, size_t frames)
 {
     if (!pipe_) return 0;
@@ -597,6 +700,7 @@ void PcmProcess::stop()
         proc_ = nullptr;
     }
     if (pipe_) { CloseHandle((HANDLE)pipe_); pipe_ = nullptr; }
+    if (in_) { CloseHandle((HANDLE)in_); in_ = nullptr; }
 }
 
 } // namespace fm

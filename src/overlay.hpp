@@ -30,6 +30,12 @@ struct OverlayState {
     int game_w = 0, game_h = 0;   // the game's output size (VISE's overlay draws in it); 0 = use the window
     std::string controls_title;
     std::vector<std::pair<std::string, std::string>> controls;
+    // A logo drawn over Custom's tile on the wheel (the game only loads Custom's own logo once):
+    // a picture under VISE's scripts folder, its centre and its size (fractions of the game picture's
+    // width / height; size = fraction of the height). Empty = none.
+    std::string logo;
+    std::wstring logo_file;   // the same picture as a full path (drawn by the plugin's own window when VISE doesn't draw)
+    float logo_x = 0.5f, logo_y = 0.0837f, logo_size = 0.100f;
 };
 
 // The game's main window (null if not found).

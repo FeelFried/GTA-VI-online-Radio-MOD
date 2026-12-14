@@ -144,11 +144,35 @@ struct Stream {
     bool dj_noted = false;           // "left alone" logged once
     unsigned long long last_ms = 0;  // last packet
     bool ever_item = false;
+    // Check that your music is still in the game's buffer by the next packet (some runners decode later).
+    const float* check_ptr = nullptr;
+    uint32_t check_n = 0;
+    uint32_t check_hash = 0;
 };
 std::mutex g_st_mu;
 std::unordered_map<uint64_t, Stream> g_streams;   // key: connection handle ^ stream id
 std::atomic<unsigned long long> g_last_heard{0};
 std::atomic<long long> g_replaced{0}, g_missed{0};
+std::atomic<long long> g_kept{0}, g_overwritten{0};
+std::atomic<bool> g_redirect{false};   // decoder_redirect: the decoder writes Custom's packets to a buffer of ours
+
+// Commands and output buffers handed to the decoder in redirect mode. A runner that decodes later still
+// finds them: each slot is reused only after 512 more redirected packets (about 10 s of one stream).
+constexpr size_t kSlots = 512, kCmdBytes = 128, kOutBytes = 32768;
+struct Slot { alignas(16) uint8_t cmd[kCmdBytes]; alignas(16) uint8_t out[kOutBytes]; };
+Slot* g_slots = nullptr;
+std::atomic<uint32_t> g_slot_next{0};
+
+uint32_t hash_floats(const float* p, uint32_t n)
+{
+    uint32_t h = 2166136261u;
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        __try { memcpy(&v, p + i, 4); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+        h = (h ^ v) * 16777619u;
+    }
+    return h;
+}
 
 uint64_t stream_key(void* h, uint32_t stream) { return (uint64_t)(uintptr_t)h * 0x9E3779B97F4A7C15ull ^ stream; }
 
@@ -189,15 +213,49 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
     const EnqueueFn next = g_next.load();
     uint8_t c[64];
     const bool ok = g_on.load() && cmd && seh_copy(c, cmd, sizeof c);
-    const HRESULT hr = next(h, cmd, total);   // the game's packet is decoded here, synchronously
-    if (!ok) return hr;
-    uint32_t kind, stream;
-    memcpy(&kind, c, 4);
-    memcpy(&stream, c + 4, 4);
-    if (kind != kActivate && kind != kDeactivate && kind != kProcess) return hr;
+    uint32_t kind = 0, stream = 0;
+    if (ok) {
+        memcpy(&kind, c, 4);
+        memcpy(&stream, c + 4, 4);
+    }
+    if (!ok || (kind != kActivate && kind != kDeactivate && kind != kProcess)) return next(h, cmd, total);
 
-    std::lock_guard<std::mutex> lk(g_st_mu);
+    std::unique_lock<std::mutex> lk(g_st_mu);
     Stream& s = g_streams[stream_key(h, stream)];
+
+    // Was your music still in the previous packet's buffer? (A runner that decodes after this call
+    // returns writes the game's song over it.)
+    if (kind == kProcess && s.custom && s.check_ptr && s.check_n) {
+        const uint32_t now = hash_floats(s.check_ptr, s.check_n);
+        if (now == s.check_hash) ++g_kept;
+        else if (g_overwritten.fetch_add(1) == 0 && g_log && !g_redirect)
+            g_log("game-sound: the game's song was written over Custom's music after the decoder returned: this "
+                  "runner decodes later. %s",
+                  g_redirect ? "decoder_redirect is on" : "Try decoder_redirect=1 in radio.ini");
+        s.check_ptr = nullptr;
+    }
+
+    // Redirect mode: for Custom's stream the decoder gets a buffer of ours, so whenever it writes, it
+    // doesn't touch the buffer the game plays; your music goes there below.
+    const uint8_t* send = cmd;
+    if (kind == kProcess && (s.custom || s.dj) && g_redirect && g_slots) {   // Custom's song, or its DJ (silenced)
+        uint32_t out_len;
+        memcpy(&out_len, c + 52, 4);
+        if (out_len && out_len <= kOutBytes) {
+            Slot& sl = g_slots[g_slot_next.fetch_add(1) % kSlots];
+            if (!seh_copy(sl.cmd, cmd, kCmdBytes)) memcpy(sl.cmd, c, sizeof c);
+            const uintptr_t mine = (uintptr_t)sl.out;
+            memcpy(sl.cmd + 56, &mine, 8);
+            send = sl.cmd;
+        }
+    }
+    lk.unlock();
+    const HRESULT hr = next(h, send, total);   // the game's packet is decoded here (synchronously on most runners)
+    lk.lock();
+    if (kind != kProcess) {
+        s = Stream{};
+        return hr;
+    }
     if (kind != kProcess) {
         s = Stream{};
         return hr;
@@ -289,6 +347,17 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         fill(s, reinterpret_cast<float*>(out_ptr), n, ch);
         g_last_heard = GetTickCount64();
         ++g_replaced;
+        s.check_ptr = reinterpret_cast<const float*>(out_ptr);
+        s.check_n = (std::min)(n * ch, 256u);
+        s.check_hash = hash_floats(s.check_ptr, s.check_n);
+    }
+    // Now and then: how much of Custom's music stayed in the game's buffers.
+    static unsigned long long s_report = 0;
+    const unsigned long long now = GetTickCount64();
+    if (g_log && s.custom && !g_redirect && now - s_report > 30000) {
+        s_report = now;
+        g_log("game-sound: Custom packets replaced %lld; still there by the next packet %lld, written over %lld%s",
+              g_replaced.load(), g_kept.load(), g_overwritten.load(), g_redirect ? " (decoder_redirect on)" : "");
     }
     return hr;
 }
@@ -353,6 +422,12 @@ bool game_audio_install(LogFn log, const std::wstring& index_path)
     return true;
 }
 
+void game_audio_set_redirect(bool on)
+{
+    if (on && !g_slots) g_slots = new Slot[kSlots]();   // ~16 MB, kept for the whole session
+    g_redirect = on;
+}
+
 void game_audio_uninstall()
 {
     g_on = false;
@@ -379,14 +454,13 @@ std::atomic<float> g_feed_boost{1.0f};
 
 void game_feed_set_boost_db(float db) { g_feed_boost = std::pow(10.0f, std::clamp(db, -12.0f, 18.0f) / 20.0f); }
 
-// Soft limiter: untouched below 0.8, then eases towards 1.0 instead of clipping.
-inline float soft_limit(float x)
-{
-    const float a = std::fabs(x);
-    if (a <= 0.8f) return x;
-    const float y = 0.8f + 0.2f * std::tanh((a - 0.8f) / 0.2f);
-    return x < 0 ? -y : y;
-}
+// Limiter for music_boost: rides the volume instead of bending the wave. When a boosted peak would pass
+// kCeiling the gain drops at once just enough, then comes back up over about a quarter second. (1.3.3
+// bent every sample above 0.8 instead: with +6 dB that squashed loud songs' bass up to 30% of the time,
+// which sounded "bass boosted".) Same gain on both channels, so the stereo picture stays put.
+constexpr float kCeiling = 0.95f;
+float g_lim_gain = 1.0f;                                   // under g_ring_mu
+const float kLimRelease = 1.0f - std::exp(-1.0f / (0.25f * 48000.0f));
 
 void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
 {
@@ -409,14 +483,19 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
         const size_t i = (size_t)g_in_pos;
         const float t = (float)(g_in_pos - (double)i);
         const size_t w = (size_t)(g_written % kRing) * 2;
+        float out[2];
         for (int c = 0; c < 2; ++c) {
             const float y0 = g_work[(i - 1) * 2 + c], y1 = g_work[i * 2 + c], y2 = g_work[(i + 1) * 2 + c],
                         y3 = g_work[(i + 2) * 2 + c];
             const float a = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
             const float b = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
             const float d = -0.5f * y0 + 0.5f * y2;
-            g_ring[w + c] = soft_limit((((a * t + b) * t + d) * t + y1) * boost);
+            out[c] = (((a * t + b) * t + d) * t + y1) * boost;
         }
+        const float peak = (std::max)(std::fabs(out[0]), std::fabs(out[1]));
+        const float want = peak > kCeiling ? kCeiling / peak : 1.0f;
+        g_lim_gain = want < g_lim_gain ? want : g_lim_gain + (want - g_lim_gain) * kLimRelease;
+        for (int c = 0; c < 2; ++c) g_ring[w + c] = std::clamp(out[c] * g_lim_gain, -1.0f, 1.0f);
         ++g_written;
         g_in_pos += step;
     }

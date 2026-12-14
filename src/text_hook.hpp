@@ -23,6 +23,9 @@ bool text_hook_set(const std::string& text);
 // The radio wheel's song lines for Custom: sets the text of Custom's song title / artist labels
 // (game thread). An empty string means no label (the game then shows no line).
 bool text_hook_set_song(const std::string& title, const std::string& artist);
+// The text of any other label (the wheel's own stations: names, song lines), answered by the same
+// hook. Needs Custom's object to be built first (text_hook_build). Game thread.
+bool text_hook_set_label(uint32_t label, const std::string& text);
 // Custom's current song title (artist = false) or artist (artist = true) label, or 0 for none.
 // Safe from any thread.
 uint32_t text_hook_song_label(bool artist);

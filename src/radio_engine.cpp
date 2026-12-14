@@ -7,9 +7,7 @@
 
 #include "radio_engine.hpp"
 #include "tags.hpp"
-#include "spotify.hpp"
-#include "game_audio.hpp"
-#include "spotify_capture.hpp"
+#include "wheel_feed.hpp"
 
 #include <windows.h>
 #include <mmsystem.h>
@@ -23,6 +21,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <thread>
 
 extern "C" {
 #include "../third_party/dr_flac.h"
@@ -316,8 +315,96 @@ private:
     HINTERNET ses_ = nullptr, con_ = nullptr, req_ = nullptr;
 };
 
+int g_stream_codepage = 0;   // 0 = auto (see fix_charset)
+bool g_radio_level = true;   // automatic loudness for internet radio
+float g_radio_boost = 1.0f;  // linear gain on top
+
+// Automatic level for internet radio: stations range from quiet to heavily compressed, so each is
+// measured over the last few seconds and brought to a normal music level (the same one the Spotify
+// capture aims at), slowly so it doesn't pump. A soft limiter keeps the peaks from clipping.
+struct RadioLevel {
+    double ms = -1.0;    // recent mean square (0..1), -1 = not measured yet
+    double gain = 1.0;
+    void reset() { ms = -1.0; gain = 1.0; }
+    void process(int16_t* buf, size_t samples)
+    {
+        if (!samples) return;
+        if (g_radio_level) {
+            double sum = 0;
+            for (size_t i = 0; i < samples; ++i) { const double x = buf[i] / 32768.0; sum += x * x; }
+            const double m = sum / samples;
+            if (m > 1e-6) {   // ignore silence (gaps, reconnects)
+                const bool first = ms < 0;
+                ms = first ? m : ms * 0.97 + m * 0.03;   // ~100 ms blocks: about 3 s memory
+                const double target = std::clamp(0.16 / std::sqrt(ms), 0.5, 8.0);   // -6 .. +18 dB
+                gain = first ? target : gain + (target - gain) * 0.05;
+            }
+        } else {
+            gain = 1.0;
+        }
+        const float g = (float)gain * g_radio_boost;
+        if (g > 0.999f && g < 1.001f) return;
+        for (size_t i = 0; i < samples; ++i) {
+            float y = buf[i] / 32768.0f * g;
+            const float a = std::fabs(y);
+            if (a > 0.8f) y = std::copysign(0.8f + 0.2f * std::tanh((a - 0.8f) / 0.2f), y);   // soft limit
+            buf[i] = (int16_t)std::lround(std::clamp(y, -1.0f, 1.0f) * 32767.0f);
+        }
+    }
+};
+
+bool valid_utf8(const std::string& s)
+{
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = (unsigned char)s[i];
+        size_t n;   // continuation bytes
+        if (c < 0x80) n = 0;
+        else if ((c >> 5) == 6) n = 1;
+        else if ((c >> 4) == 14) n = 2;
+        else if ((c >> 3) == 30) n = 3;
+        else return false;
+        if (i + n >= s.size() && n) return false;
+        for (size_t k = 1; k <= n; ++k)
+            if (((unsigned char)s[i + k] >> 6) != 2) return false;
+        i += n + 1;
+    }
+    return true;
+}
+
+// Many stations (Russian ones especially) send their song titles in an old 8-bit code page, not UTF-8.
+std::string fix_charset(const std::string& s)
+{
+    if (s.empty() || (g_stream_codepage == 0 && valid_utf8(s)) || g_stream_codepage == 65001) return s;
+    UINT cp = (UINT)g_stream_codepage;
+    if (!cp) {
+        // Cyrillic text in Windows-1251 is mostly bytes >= 0xC0; Western text in 1252 only has a few accents.
+        size_t letters = 0, high = 0;
+        for (unsigned char c : s) {
+            if (c >= 0xC0) ++high, ++letters;
+            else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') ++letters;
+        }
+        cp = high * 2 > letters ? 1251 : 1252;
+    }
+    const int n = MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return s;
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(cp, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return narrow(w);
+}
+
+// "StreamTitle='Artist - Title';" from an ICY metadata block. Empty when there's none.
+std::string icy_title(const std::string& m)
+{
+    const size_t a = m.find("StreamTitle='");
+    if (a == std::string::npos) return {};
+    const size_t b = m.find("';", a + 13);
+    std::string t = m.substr(a + 13, b == std::string::npos ? std::string::npos : b - (a + 13));
+    while (!t.empty() && (t.back() == '\0' || t.back() == ' ')) t.pop_back();
+    return fix_charset(t);
+}
+
 struct Mp3Stream : Source {
-    HttpConn http;
+    std::unique_ptr<HttpConn> http;
     drmp3 mp3{};
     bool ok = false;
     int metaint = 0;
@@ -334,12 +421,12 @@ struct Mp3Stream : Source {
                 return total;   // station changed: let the decoder bail out
             if (metaint > 0 && until_meta == 0) {
                 uint8_t len = 0;
-                if (http.read(&len, 1) != 1) return total;
+                if (http->read(&len, 1) != 1) return total;
                 const size_t mlen = (size_t)len * 16;
                 std::string meta(mlen, '\0');
                 size_t got = 0;
                 while (got < mlen) {
-                    const size_t r = http.read(meta.data() + got, mlen - got);
+                    const size_t r = http->read(meta.data() + got, mlen - got);
                     if (!r) return total;
                     got += r;
                 }
@@ -349,7 +436,7 @@ struct Mp3Stream : Source {
             }
             size_t want = n - total;
             if (metaint > 0 && want > (size_t)until_meta) want = (size_t)until_meta;
-            const size_t r = http.read(out + total, want);
+            const size_t r = http->read(out + total, want);
             if (!r) return total;
             total += r;
             if (metaint > 0) until_meta -= (int)r;
@@ -359,10 +446,7 @@ struct Mp3Stream : Source {
 
     void parse_meta(const std::string& m)
     {
-        const size_t a = m.find("StreamTitle='");
-        if (a == std::string::npos) return;
-        const size_t b = m.find("';", a + 13);
-        std::string t = m.substr(a + 13, b == std::string::npos ? std::string::npos : b - (a + 13));
+        const std::string t = icy_title(m);
         if (!t.empty() && t != title) { title = t; title_changed = true; }
     }
 
@@ -374,6 +458,96 @@ struct Mp3Stream : Source {
     ~Mp3Stream() override { if (ok) drmp3_uninit(&mp3); }
 
     size_t read(int16_t* o, size_t f) override { return ok ? (size_t)drmp3_read_pcm_frames_s16(&mp3, f, o) : 0; }
+};
+
+// Any other stream (AAC / AAC+, OGG Vorbis / Opus, FLAC, HLS): ffmpeg decodes it to 48 kHz stereo.
+// For Icecast / Shoutcast streams this plugin still does the HTTP itself (so song titles keep coming
+// from the ICY metadata) and feeds the audio to ffmpeg's stdin from a small thread. HLS (.m3u8)
+// playlists are handed to ffmpeg as a URL.
+struct FfStream : Source {
+    std::unique_ptr<HttpConn> http;   // null = ffmpeg reads the URL itself
+    PcmProcess proc;
+    std::thread feeder;
+    std::atomic<bool> quit{false};
+    int metaint = 0;
+    std::mutex meta_mx;
+    std::string pending;              // newest title from the feeder thread
+    std::atomic<bool> has_pending{false};
+    const std::atomic<int>* gen = nullptr;
+    int my_gen = 0;
+    bool ok = false;
+
+    FfStream() { channels = 2; rate = 48000; }
+
+    void feed()
+    {
+        std::vector<uint8_t> buf(16384);
+        int until_meta = metaint;
+        while (!quit) {
+            if (metaint > 0 && until_meta == 0) {
+                uint8_t len = 0;
+                if (http->read(&len, 1) != 1) break;
+                std::string meta((size_t)len * 16, '\0');
+                size_t got = 0;
+                while (got < meta.size()) {
+                    const size_t r = http->read(meta.data() + got, meta.size() - got);
+                    if (!r) break;
+                    got += r;
+                }
+                if (got < meta.size()) break;
+                if (std::string t = icy_title(meta); !t.empty()) {
+                    std::lock_guard<std::mutex> lk(meta_mx);
+                    pending = std::move(t);
+                    has_pending = true;
+                }
+                until_meta = metaint;
+                continue;
+            }
+            size_t want = buf.size();
+            if (metaint > 0 && want > (size_t)until_meta) want = (size_t)until_meta;
+            const size_t r = http->read(buf.data(), want);
+            if (!r || !proc.write(buf.data(), r)) break;
+            if (metaint > 0) until_meta -= (int)r;
+        }
+        proc.kill();   // connection gone: let read() see the end so the station reconnects
+    }
+
+    ~FfStream() override
+    {
+        quit = true;
+        proc.kill();
+        if (http) http->close();   // also cancels a read the feeder is blocked in
+        if (feeder.joinable()) feeder.join();
+        proc.stop();
+    }
+
+    size_t read(int16_t* o, size_t f) override
+    {
+        if (!ok) return 0;
+        if (has_pending.exchange(false)) {
+            std::lock_guard<std::mutex> lk(meta_mx);
+            if (pending != title) { title = pending; title_changed = true; }
+        }
+        char* p = reinterpret_cast<char*>(o);
+        const size_t want = f * 4;
+        size_t got = 0;
+        ULONGLONG last = GetTickCount64();
+        while (got < want) {
+            if (gen && gen->load() != my_gen) break;   // station changed
+            const long long avail = proc.available();
+            if (avail < 0) break;                      // ffmpeg ended
+            if (avail == 0) {
+                if (GetTickCount64() - last > 15000) break;   // nothing for 15 s: reconnect
+                Sleep(5);
+                continue;
+            }
+            const size_t r = proc.read_bytes(p + got, std::min<size_t>((size_t)avail, want - got));
+            if (!r) break;
+            got += r;
+            last = GetTickCount64();
+        }
+        return got / 4;
+    }
 };
 
 // Pulls the first stream URL out of an .m3u / .pls playlist body.
@@ -393,51 +567,100 @@ std::string playlist_first_url(const std::string& body)
     return {};
 }
 
+std::unique_ptr<Source> open_ffmpeg_url(const std::string& url, LogFn log)
+{
+    if (!ff_ready()) return nullptr;
+    auto s = std::make_unique<FfStream>();
+    if (!s->proc.start(url, 0, true)) { log("custom-radio: could not start ffmpeg for %s", url.c_str()); return nullptr; }
+    s->ok = true;
+    log("custom-radio: stream connected through ffmpeg (HLS): %s", url.c_str());
+    return s;
+}
+
 std::unique_ptr<Source> open_stream(std::string url, LogFn log, const std::atomic<int>* gen, int my_gen)
 {
-    for (int hop = 0; hop < 2; ++hop) {
-        auto s = std::make_unique<Mp3Stream>();
-        const DWORD status = s->http.open(widen(url), log);
+    bool force_ffmpeg = false;   // the MP3 decoder already failed on this stream
+    for (int hop = 0; hop < 4; ++hop) {
+        bool path_is_list = false;   // .m3u / .m3u8 / .pls: a playlist, whatever the server calls it
+        {
+            std::string l = url;
+            for (auto& c : l) c = (char)tolower((unsigned char)c);
+            const std::string path = l.substr(0, l.find('?'));
+            for (const char* ext : {".m3u", ".m3u8", ".pls"}) {
+                const size_t n = strlen(ext);
+                if (path.size() > n && path.compare(path.size() - n, n, ext) == 0) path_is_list = true;
+            }
+        }
+        auto http = std::make_unique<HttpConn>();
+        const DWORD status = http->open(widen(url), log);
         if (status == 0) return nullptr;
         if (status >= 400) {
             log("custom-radio: station returned HTTP %lu: %s", status, url.c_str());
             return nullptr;
         }
-        const std::wstring ct = s->http.content_type();
-        const bool is_playlist = ct.find(L"mpegurl") != std::wstring::npos || ct.find(L"scpls") != std::wstring::npos ||
-                                 ct.find(L"x-pls") != std::wstring::npos;
+        const std::wstring ct = http->content_type();
+        const bool is_playlist = path_is_list || ct.find(L"mpegurl") != std::wstring::npos || ct.find(L"scpls") != std::wstring::npos ||
+                                 ct.find(L"x-pls") != std::wstring::npos || ct.find(L"text/") != std::wstring::npos;
         if (is_playlist) {
             std::string body;
             char buf[4096];
             size_t r;
-            while (body.size() < 65536 && (r = s->http.read(buf, sizeof buf)) > 0) body.append(buf, r);
+            while (body.size() < 65536 && (r = http->read(buf, sizeof buf)) > 0) body.append(buf, r);
+            if (body.find("#EXT-X-") != std::string::npos) return open_ffmpeg_url(url, log);   // HLS (segments, not a list)
             const std::string next = playlist_first_url(body);
             if (next.empty()) { log("custom-radio: playlist had no stream URL: %s", url.c_str()); return nullptr; }
             log("custom-radio: playlist -> %s", next.c_str());
             url = next;
             continue;
         }
-        if (ct.find(L"ogg") != std::wstring::npos || ct.find(L"aac") != std::wstring::npos ||
-            ct.find(L"mp4") != std::wstring::npos) {
-            log("custom-radio: unsupported stream format '%s' (MP3 streams only): %s", narrow(ct).c_str(), url.c_str());
+        const std::wstring mi = http->header(L"icy-metaint");
+        const int metaint = mi.empty() ? 0 : _wtoi(mi.c_str());
+        const std::wstring icy_name = http->header(L"icy-name");
+        const bool mp3_type = (ct.find(L"mpeg") != std::wstring::npos || ct.find(L"mp3") != std::wstring::npos);
+        const bool unknown_type = ct.empty() || ct.find(L"octet-stream") != std::wstring::npos;
+
+        if (!force_ffmpeg && (mp3_type || unknown_type)) {
+            // MP3: decoded right here, no extra tools needed.
+            auto s = std::make_unique<Mp3Stream>();
+            s->http = std::move(http);
+            s->metaint = metaint;
+            s->until_meta = metaint;
+            s->gen = gen;
+            s->my_gen = my_gen;
+            if (drmp3_init(&s->mp3, &Mp3Stream::on_read, nullptr, nullptr, nullptr, s.get(), nullptr) &&
+                s->mp3.channels >= 1 && s->mp3.channels <= 2 && s->mp3.sampleRate) {
+                s->ok = true;
+                s->channels = s->mp3.channels;
+                s->rate = s->mp3.sampleRate;
+                if (s->title.empty() && !icy_name.empty()) { s->title = fix_charset(narrow(icy_name)); s->title_changed = true; }
+                log("custom-radio: stream connected (MP3, %u Hz, %u ch, metaint %d): %s", s->rate, s->channels, s->metaint,
+                    url.c_str());
+                return s;
+            }
+            // Switched away while connecting: the decoder only stopped because its reads were cut off.
+            if (gen && gen->load() != my_gen) return nullptr;
+            if (mp3_type) {
+                log("custom-radio: could not decode the MP3 stream, trying ffmpeg: %s", url.c_str());
+            }
+            force_ffmpeg = true;   // reconnect and give it to ffmpeg
+            continue;
+        }
+
+        // AAC / OGG / Opus / FLAC / anything else: ffmpeg.
+        if (!ff_ready()) {
+            log("custom-radio: '%s' stream (%s) needs ffmpeg; waiting for it", narrow(ct).c_str(), url.c_str());
             return nullptr;
         }
-        const std::wstring mi = s->http.header(L"icy-metaint");
-        s->metaint = mi.empty() ? 0 : _wtoi(mi.c_str());
-        s->until_meta = s->metaint;
+        auto s = std::make_unique<FfStream>();
+        s->http = std::move(http);
+        s->metaint = metaint;
         s->gen = gen;
         s->my_gen = my_gen;
-        const std::wstring icy_name = s->http.header(L"icy-name");
-        if (!drmp3_init(&s->mp3, &Mp3Stream::on_read, nullptr, nullptr, nullptr, s.get(), nullptr)) {
-            log("custom-radio: could not decode stream (not MP3?): %s", url.c_str());
-            return nullptr;
-        }
+        if (!s->proc.start_fed()) { log("custom-radio: could not start ffmpeg for %s", url.c_str()); return nullptr; }
         s->ok = true;
-        s->channels = s->mp3.channels;
-        s->rate = s->mp3.sampleRate;
-        if (s->channels == 0 || s->channels > 2 || s->rate == 0) return nullptr;
-        if (s->title.empty() && !icy_name.empty()) { s->title = narrow(icy_name); s->title_changed = true; }
-        log("custom-radio: stream connected (%u Hz, %u ch, metaint %d): %s", s->rate, s->channels, s->metaint, url.c_str());
+        if (!icy_name.empty()) { s->title = fix_charset(narrow(icy_name)); s->title_changed = true; }
+        s->feeder = std::thread([p = s.get()] { p->feed(); });
+        log("custom-radio: stream connected through ffmpeg ('%s', metaint %d): %s", narrow(ct).c_str(), metaint, url.c_str());
         return s;
     }
     return nullptr;
@@ -506,7 +729,6 @@ public:
     void flush()
     {
         if (dev_) waveOutReset(dev_);   // marks all queued buffers done
-        game_feed_flush();              // the game's copy too: play the new audio at once
     }
 
     // Returns a free buffer's sample pointer, or nullptr after waiting up to wait_ms.
@@ -596,15 +818,35 @@ void RadioEngine::stop()
 
 void RadioEngine::set_playing(bool p) { playing_ = p; }
 
+void RadioEngine::set_stream_codepage(int cp) { g_stream_codepage = cp; }
+
+std::string text_to_utf8(const std::string& s) { return fix_charset(s); }
+
+void RadioEngine::set_radio_level(bool on, float boost_db)
+{
+    g_radio_level = on;
+    g_radio_boost = std::pow(10.0f, std::clamp(boost_db, -12.0f, 18.0f) / 20.0f);
+}
+
 void RadioEngine::next_station()
 {
+    std::shared_lock<std::shared_mutex> lk(st_mx_);
     if (stations_.empty()) return;
     station_ = (station_.load() + 1) % (int)stations_.size();
     station_gen_++;
 }
 
+void RadioEngine::select_station(int i)
+{
+    std::shared_lock<std::shared_mutex> lk(st_mx_);
+    if (i < 0 || i >= (int)stations_.size() || i == station_.load()) return;
+    station_ = i;
+    station_gen_++;
+}
+
 void RadioEngine::prev_station()
 {
+    std::shared_lock<std::shared_mutex> lk(st_mx_);
     if (stations_.empty()) return;
     const int n = (int)stations_.size();
     station_ = (station_.load() + n - 1) % n;
@@ -615,21 +857,37 @@ void RadioEngine::set_shuffle(bool on)
 {
     shuffle_ = on;
     reshuffle_req_ = true;
-    if (is_spotify(station_.load())) spotify_set_shuffle(on);
+}
+
+// On an internet radio station, next / previous track go to the next / previous radio station
+// (skipping Local Music, Spotify and YouTube). Returns false when there is no other one.
+bool RadioEngine::step_radio(int dir)
+{
+    const int n = (int)stations_.size();
+    const int cur = station_.load();
+    for (int k = 1; k < n; ++k) {
+        const int i = ((cur + dir * k) % n + n) % n;
+        if (is_stream(i)) {
+            station_ = i;
+            station_gen_++;
+            return true;
+        }
+    }
+    return false;
 }
 
 void RadioEngine::next_track()
 {
-    if (is_spotify(station_.load())) { spotify_next(); return; }
-    if (is_stream(station_.load())) { next_station(); return; }
+    std::shared_lock<std::shared_mutex> lk(st_mx_);
+    if (is_stream(station_.load())) { step_radio(1); return; }
     track_cmd_ = 0;
     station_gen_++;
 }
 
 void RadioEngine::prev_track()
 {
-    if (is_spotify(station_.load())) { spotify_prev(); return; }
-    if (is_stream(station_.load())) { prev_station(); return; }
+    std::shared_lock<std::shared_mutex> lk(st_mx_);
+    if (is_stream(station_.load())) { step_radio(-1); return; }
     track_cmd_ = 2;
     station_gen_++;
 }
@@ -647,8 +905,7 @@ void RadioEngine::set_tracks(int station, std::vector<YtTrack> tracks)
 
 void RadioEngine::seek_by(int ms)
 {
-    if (is_spotify(station_.load())) spotify_seek_by(ms);
-    else seek_ms_ += ms;
+    seek_ms_ += ms;
 }
 
 
@@ -656,7 +913,77 @@ void RadioEngine::change_volume(int d) { volume_ = std::clamp(volume_.load() + d
 
 std::wstring RadioEngine::station_name(int i) const
 {
+    std::shared_lock<std::shared_mutex> lk(st_mx_);
     return (i >= 0 && i < (int)stations_.size()) ? stations_[i].name : L"";
+}
+
+size_t RadioEngine::station_count() const
+{
+    std::shared_lock<std::shared_mutex> lk(st_mx_);
+    return stations_.size();
+}
+
+bool RadioEngine::station_is_radio(int i) const
+{
+    std::shared_lock<std::shared_mutex> lk(st_mx_);
+    return is_stream(i);
+}
+
+void RadioEngine::replace_radios(std::vector<Station> radios)
+{
+    std::lock_guard<std::mutex> lk(pending_mx_);
+    pending_radios_ = std::move(radios);
+    has_pending_ = true;
+}
+
+void RadioEngine::apply_radios(int& src_station, int& src_gen)
+{
+    std::vector<Station> radios;
+    {
+        std::lock_guard<std::mutex> lk(pending_mx_);
+        radios = std::move(pending_radios_);
+    }
+    const int cur = station_.load();
+    const bool cur_radio = is_stream(cur);
+    const std::wstring cur_name = cur_radio ? stations_[cur].name : std::wstring();
+    const std::string cur_url = cur_radio ? stations_[cur].url : std::string();
+    int idx = cur;
+    bool reconnect = false;
+    size_t keep, total;
+    {
+        std::unique_lock<std::shared_mutex> lk(st_mx_);
+        keep = stations_.size();
+        while (keep > 0 && is_stream((int)keep - 1)) --keep;   // the radio stations are the last ones
+        stations_.resize(keep);
+        for (auto& r : radios) stations_.push_back(std::move(r));
+        total = stations_.size();
+        if (cur_radio) {
+            idx = -1;
+            for (size_t i = keep; i < total; ++i)
+                if (stations_[i].name == cur_name) { idx = (int)i; break; }
+            if (idx < 0) {
+                idx = total > keep ? (int)keep : 0;   // gone: the first radio station (or the first source)
+                reconnect = true;
+            } else if (stations_[idx].url != cur_url) {
+                reconnect = true;                       // same name, new link
+            }
+        } else if (idx >= (int)total) {
+            idx = 0;
+            reconnect = true;
+        }
+        station_ = idx;
+        std::lock_guard<std::mutex> yl(yt_mu_);
+        yt_.resize(total);
+        yt_state_.resize(total, 0);
+    }
+    if (reconnect) {
+        station_gen_++;
+    } else if (src_station == cur) {
+        src_station = idx;   // the same stream, now at another place in the list: keep it playing
+    }
+    (void)src_gen;
+    log_("custom-radio: radio stations reloaded: %zu (Custom now on %s%s)", total - keep,
+         total ? narrow(stations_[idx].name).c_str() : "nothing", reconnect ? ", reconnecting" : "");
 }
 
 void RadioEngine::publish_title(const std::string& text, const std::string& song, const std::string& artist)
@@ -718,59 +1045,11 @@ void RadioEngine::worker()
     auto paused_since = std::chrono::steady_clock::now();
     bool was_playing = false;
     int fail_streak = 0;
+    RadioLevel level;
 
-    unsigned spot_song = 0;
-    int spot_media = 0;
     while (!quit_) {
+        if (has_pending_.exchange(false)) apply_radios(src_station, src_gen);
         if (stations_.empty()) { Sleep(200); continue; }
-
-        // Spotify plays its own audio: the engine only steers it and reports its song.
-        const int cur_st = station_.load();
-        const bool spot = is_spotify(cur_st);
-        const int media = spot ? stations_[cur_st].media : 0;
-        spotify_set_active(media);
-        if (media != spot_media) { spot_media = media; spot_song = 0; }   // coming back shows its song again
-        if (!spot) spotcap_set(false, 0.0f);
-        if (spot) {
-            if (src) { src.reset(); out.flush(); src_gen = -1; src_station = -1; }
-            if (was_playing) { out.pause(); was_playing = false; }
-            spotify_set_playing(playing_ && GetTickCount64() - hb_ms_.load() <= 300);
-            const float v = volume_.load() / 100.0f;
-            // Through the game: Spotify's sound is recorded and fed to Custom like local music, and the app
-            // itself is turned down so it isn't heard directly. If recording doesn't work, it plays directly.
-            const bool feed = game_feed_.load() && media == 1;   // only the Spotify app can be recorded
-            spotcap_set(feed, v * v);
-            spotify_set_volume(feed && !spotcap_failed() ? kSpotifyQuietVolume : v * v * gain_.load());
-            const SpotifyState sp = spotify_state();
-            const char* app = media == 2 ? "Apple Music" : "Spotify";
-            if (sp.target != media) {
-                // The controller hasn't switched over yet: don't show the last app's song.
-                np_len_ = 0; np_pos_ = 0; seek_ms_ = 0;
-                Sleep(50);
-                continue;
-            }
-            if (!sp.found && spot_song != ~0u) {
-                spot_song = ~0u;
-                publish_title(app, app, std::string("Open ") + app + " to play");
-            }
-            if (sp.found && sp.song_id != spot_song) {
-                spot_song = sp.song_id;
-                if (sp.title.empty()) {
-                    log_("custom-radio: [%s] nothing loaded in the player yet", app);
-                    publish_title(app, app, std::string("Play a song in ") + app);
-                } else {
-                    const std::string text = sp.artist.empty() ? sp.title : sp.artist + " - " + sp.title;
-                    log_("custom-radio: [%s] %s", app, text.c_str());
-                    publish_title(text, sp.title, sp.artist);
-                }
-            }
-            np_rate_ = 1000;
-            np_len_ = (unsigned long long)(sp.len_s * 1000);
-            np_pos_ = (unsigned long long)(sp.pos_s * 1000) + 300;   // now_playing() takes the output delay off
-            seek_ms_ = 0;
-            Sleep(50);
-            continue;
-        }
 
         if (!playing_ || GetTickCount64() - hb_ms_.load() > 300) {
             if (was_playing) { out.pause(); paused_since = std::chrono::steady_clock::now(); was_playing = false; }
@@ -778,7 +1057,7 @@ void RadioEngine::worker()
             if (src && is_stream(src_station) &&
                 std::chrono::steady_clock::now() - paused_since > std::chrono::seconds(3)) {
                 src.reset();
-                out.flush();
+                { out.flush(); if (WheelFeed* wf = wheel_feed_.load()) wf->flush(); }
             }
             Sleep(30);
             continue;
@@ -790,7 +1069,7 @@ void RadioEngine::worker()
         if (!src || gen != src_gen || st != src_station) {
             const bool user_change = src && (gen != src_gen || st != src_station);
             src.reset();
-            if (user_change) out.flush();
+            if (user_change) { out.flush(); if (WheelFeed* wf = wheel_feed_.load()) wf->flush(); }
             const Station& s = stations_[st];
             if (s.youtube) {
                 int state;
@@ -846,6 +1125,10 @@ void RadioEngine::worker()
                 }
             } else {
                 src = open_stream(s.url, log_, &station_gen_, gen);
+                level.reset();
+                np_len_ = 0;   // live: no length, so the progress bar stays hidden
+                np_rate_ = src ? src->rate : 0;
+                np_pos_ = 0;
             }
             src_gen = gen;
             src_station = st;
@@ -880,11 +1163,11 @@ void RadioEngine::worker()
             const uint64_t len = src->length();
             if (len && (uint64_t)target >= len) {
                 src.reset();            // past the end: next song
-                out.flush();
+                { out.flush(); if (WheelFeed* wf = wheel_feed_.load()) wf->flush(); }
                 continue;
             }
             if (src->seek((uint64_t)target)) {
-                out.flush();
+                { out.flush(); if (WheelFeed* wf = wheel_feed_.load()) wf->flush(); }
                 played = (uint64_t)target;
                 np_pos_ = played;
                 const unsigned pos = (unsigned)(played / src->rate), tot = (unsigned)(len / src->rate);
@@ -905,15 +1188,15 @@ void RadioEngine::worker()
         // The device is always stereo (so the sound can be placed left/right): widen a mono source.
         if (src->channels == 1)
             for (size_t f = got; f-- > 0;) buf[f * 2] = buf[f * 2 + 1] = buf[f];
+        if (is_stream(src_station)) level.process(buf, got * 2);
         if (src->title_changed) {
             src->title_changed = false;
             log_("custom-radio: [%s] %s", narrow(stations_[src_station].name).c_str(), src->title.c_str());
             publish_title(src->title, src->song, src->artist);
         }
         if (got > 0) {
-            if (game_feed_.load()) {
-                const float v = volume_.load() / 100.0f;
-                game_feed_push(buf, got, src->rate, v * v);
+            if (WheelFeed* wf = wheel_feed_.load()) {
+                wf->push(buf, got, src->rate);
                 out.submit(got, 0, 0.0f);   // silent: the output only keeps time
             } else {
                 out.submit(got, volume_.load(), gain_.load(), spatial());
