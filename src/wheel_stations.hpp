@@ -40,6 +40,8 @@ using TextFn = bool (*)(uint32_t label, const std::string& text);
 // Checks every game function used against this game build. false: nothing is touched, ever.
 bool install(uintptr_t game_base, LogFn log, FillFn fill, TextFn text);
 bool installed();
+// The logo_watch test (logo_watch.hpp): on before install.
+void set_logo_watch(bool on);
 
 
 // The stations to show and their volume in dB (0 = the level of the game's stations).

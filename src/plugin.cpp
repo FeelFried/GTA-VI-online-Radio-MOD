@@ -1,7 +1,8 @@
 // plugin.cpp  --  GTA6 Custom Radio, a VISE plugin (GTA VI 1.0.2.1, PC runners)
 //
-// Internet radio on the game's own radio wheel: up to 8 places beside the game's stations, each
-// one or more stations from radio_stations.txt ([slot1] .. [slot8]). Every place streams the station
+// Internet radio on the game's own radio wheel: up to 32 places beside the game's stations, each
+// one or more stations from radio_stations.txt ([slot1] .. [slot32]; past 8 the wheel's logo tray is
+// widened, wheel_tray.cpp). Every place streams the station
 // picked in it all the time and plays through the game's own sound (wheel_stations.cpp,
 // wheel_feed.cpp) wherever the game tunes to it: your car, a car you left, speakers, passing cars.
 // The wheel shows each one's name, logo (wheel_logo.cpp) and the song it sends.
@@ -22,6 +23,8 @@
 #include "ds_pad.hpp"
 #include "youtube.hpp"
 #include "wheel_stations.hpp"
+#include "logo_watch.hpp"
+#include "wheel_tray.hpp"
 #include "wheel_feed.hpp"
 #include "wheel_logo.hpp"
 
@@ -99,6 +102,9 @@ struct Config {
     float bar_x = 0.4350f, bar_y = 0.2850f, bar_w = 0.1220f, bar_h = 0.0055f, bar_text = 0.0250f;
     uint32_t bar_color = 0xFF8C00FF;                  // RRGGBBAA
     bool show_controls = true;                        // controls box in the bottom-left while the wheel is open
+    int logo_watch = 0;                               // test (log only): 1 = who reads the wheel's logo table, 2 = trace the logo tray
+    int tray_limit = 0;                               // test with logo_watch=2: raise the logo tray's limit (game: 30) to this
+    bool more_places = true;                          // widen the wheel's logo tray past the game's 30 (more than 8 places)
     int  button_names = 0;                            // 0 = from the controller in use, 1 = PlayStation, 2 = Xbox
     int  media_slider = 1;                            // which game volume slider is Media (radio)
     bool radio_auto_download = true;                  // fetch ffmpeg for internet radio that isn't MP3
@@ -110,7 +116,7 @@ struct Config {
 const char kDefaultIni[] =
     "; GTA6 Custom Radio - settings\n"
     ";\n"
-    "; Your internet radio stations are on the game's radio wheel, beside the game's own: up to 8 places,\n"
+    "; Your internet radio stations are on the game's radio wheel, beside the game's own: up to 32 places,\n"
     "; set in radio_stations.txt. While one of them is tuned, the station buttons below switch between\n"
     "; the stations of that place.\n"
     ";\n"
@@ -154,6 +160,12 @@ const char kDefaultIni[] =
     "bar_color=FF8C00\n"
     "; 1 = show the controller controls in the bottom-left corner while the radio wheel is open\n"
     "show_controls=1\n"
+    "; 1 = more than 8 places: the wheel's logo tray is widened past the game's 30 stations (0 = the\n"
+    ";     game's wheel as it is, 8 places of yours)\n"
+    "more_places=1\n"
+    "\n"
+    "; test: 1 = write to radio.log which code of the game reads the wheel's logos (changes nothing)\n"
+    "logo_watch=0\n"
     "; button names on screen: auto (from the controller in use), playstation or xbox\n"
     "button_names=auto\n"
     ";\n"
@@ -342,6 +354,9 @@ Config load_config(const std::wstring& path)
             c.bar_color = col;
         }
         else if (k == "SHOW_CONTROLS") c.show_controls = atoi(v.c_str()) != 0;
+        else if (k == "LOGO_WATCH") c.logo_watch = atoi(v.c_str());
+        else if (k == "TRAY_LIMIT") c.tray_limit = atoi(v.c_str());
+        else if (k == "MORE_PLACES") c.more_places = atoi(v.c_str()) != 0;
         else if (k == "BUTTON_NAMES") {
             const std::string u = upper(trim(v));
             c.button_names = u == "PLAYSTATION" || u == "PS" ? 1 : u == "XBOX" ? 2 : 0;
@@ -363,10 +378,10 @@ const char kDefaultRadios[] =
     "# the link (PNG, JPG, ...; square, best 256x256):\n"
     "#   Dorognoe Radio=https://dorognoe.hostingradio.ru:8000/dorognoe | dorognoe.png\n"
     "#\n"
-    "# The radio wheel has room for 8 places of yours beside the game's stations. Sections [slot1] ..\n"
-    "# [slot8] say which stations share a place: while the place is tuned, the station buttons (X on the\n"
+    "# The radio wheel has room for 32 places of yours beside the game's stations (8 with more_places=0\n"
+    "# in radio.ini). Sections [slot1] .. [slot32] say which stations share a place: while the place is tuned, the station buttons (X on the\n"
     "# open wheel, Page Down / Page Up) switch between them, and the wheel shows the one playing with its\n"
-    "# name, logo and song. Without any section the first 8 stations get a place each.\n"
+    "# name, logo and song. Without any section the first stations get a place each (up to 32).\n"
     "#   [slot1]\n"
     "#   Station A=https://...\n"
     "#   Station B=https://...\n"
@@ -407,9 +422,12 @@ std::string narrow(const std::wstring& w)
 }
 
 // ---- stations and places on the wheel ------------------------------------------------------
-// The wheel holds at most 30 stations and the game's take 22: 8 places of ours. Each place is one
+// The game's wheel holds 30 stations in its logo tray and the game's take 22: 8 places of ours. With
+// the tray widened (wheel_tray.cpp, more_places=1) there is room for kWheelSlots. Each place is one
 // station on the wheel; the station buttons switch between the stations of its [slotN] section.
-constexpr int kWheelSlots = 8;
+constexpr int kWheelSlots = 32;
+constexpr int kGamePlaces = 8;   // places of ours the game's own wheel can show
+int g_places_max = kGamePlaces;  // kWheelSlots once the tray is widened
 std::vector<int> g_radio_slot;                  // place of each radio_stations.txt station (0 = none)
 std::vector<std::wstring> g_radio_logo;         // its logo picture (full path, empty = none)
 std::string g_slot_pick[kWheelSlots + 1];       // the station picked in each place (name, UTF-8)
@@ -500,7 +518,7 @@ std::vector<fm::Station> load_playlist_file(const std::wstring& path, const std:
 }
 
 // radio_stations.txt: "Name=URL" or just "URL" per line, optionally "| logo.png" after it.
-// [slot1] .. [slot8] sections put the stations below them in that place on the radio wheel.
+// [slot1] .. [slot32] sections put the stations below them in that place on the radio wheel.
 std::vector<fm::Station> load_stations(const std::wstring& path, fm::LogFn log, std::vector<std::wstring>* playlists = nullptr)
 {
     std::vector<fm::Station> out;
@@ -508,7 +526,7 @@ std::vector<fm::Station> load_stations(const std::wstring& path, fm::LogFn log, 
     if (!read_text(path, text)) return out;
     const size_t slash = path.find_last_of(L"\\/");
     const std::wstring folder = slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1);
-    int slot = 0;   // [slot1] .. [slot8]: the stations below share one station on the radio wheel
+    int slot = 0;   // [slot1] .. [slot32]: the stations below share one station on the radio wheel
     for_each_line(text, [&](const std::string& raw) {
         std::string line = trim(raw);
         if (line.empty() || line[0] == '#' || line[0] == ';') return;
@@ -568,7 +586,7 @@ std::vector<fm::Station> load_stations(const std::wstring& path, fm::LogFn log, 
     return out;
 }
 
-// Slots of the stations just loaded. No [slotN] section anywhere: the first 8 stations get slots 1-8.
+// Slots of the stations just loaded. No [slotN] section anywhere: the first stations get slots 1, 2, ...
 void set_radio_slots(const std::vector<fm::Station>& radios, fm::LogFn log)
 {
     g_radio_slot.assign(radios.size(), 0);
@@ -615,8 +633,10 @@ void load_state()
         const std::string k = upper(trim(line.substr(0, eq)));
         const int v = atoi(line.c_str() + eq + 1);
         if (k == "GAME_VOLUME") g_saved_game_volume = std::clamp(v, 0, 100);
-        else if (k.size() == 5 && k.rfind("SLOT", 0) == 0 && k[4] >= '1' && k[4] < '1' + kWheelSlots)
-            g_slot_pick[k[4] - '0'] = trim(line.substr(eq + 1));
+        else if (k.size() > 4 && k.size() <= 6 && k.rfind("SLOT", 0) == 0 && isdigit((unsigned char)k[4])) {
+            const int sl = atoi(k.c_str() + 4);
+            if (sl >= 1 && sl <= kWheelSlots) g_slot_pick[sl] = trim(line.substr(eq + 1));
+        }
     });
 }
 
@@ -897,6 +917,12 @@ void update_wheel_stations(double dt)
         if (tried) return;
         tried = true;
         if (!fm::text_hook_ready()) logf("wheel: no text hook: the stations will have no names");
+        ws::set_logo_watch(g_cfg.logo_watch == 1);
+        if (g_cfg.logo_watch == 2) fm::tray_trace(reinterpret_cast<uintptr_t>(base), &logf, (uint32_t)std::max(0, g_cfg.tray_limit));
+        if (g_cfg.logo_watch) logf("wheel: logo_watch test %d on", g_cfg.logo_watch);
+        if (g_cfg.more_places && g_cfg.logo_watch != 2 &&
+            fm::wheel_tray_widen(reinterpret_cast<uintptr_t>(base), (uint8_t)std::min(255, kWheelSlots + 22 + 10), &logf))
+            g_places_max = kWheelSlots;
         if (!ws::install(reinterpret_cast<uintptr_t>(base), &logf, &wheel_station_fill, &fm::text_hook_set_label)) {
             failed = true;
             logf("wheel: this game build is not supported: no stations on the wheel");
@@ -909,9 +935,17 @@ void update_wheel_stations(double dt)
     if (list_timer <= 0.0) {
         list_timer = 0.5;
         listings.clear();
+        static bool told_full = false;
         for (int sl = 1; sl <= kWheelSlots; ++sl) {
             const int pick = slot_pick(sl);
             if (pick < 0) continue;
+            if ((int)listings.size() >= g_places_max) {
+                if (!told_full) {
+                    told_full = true;
+                    logf("wheel: more places than the wheel can show (%d): from slot %d on they are left off", g_places_max, sl);
+                }
+                break;
+            }
             listings.push_back({slot_hash(sl), narrow(eng(sl).station_name(pick)), wheel_logo_of(pick)});
         }
     }
@@ -929,7 +963,12 @@ void update_wheel_stations(double dt)
 // Every place plays the station picked in it, and shows that station's song on the wheel.
 void update_slot_engines()
 {
-    static int s_pick[kWheelSlots + 1] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+    static int s_pick[kWheelSlots + 1];
+    static bool s_pick_set = false;
+    if (!s_pick_set) {
+        s_pick_set = true;
+        for (int& p : s_pick) p = -1;
+    }
     static bool s_on[kWheelSlots + 1] = {};
     static unsigned s_seq[kWheelSlots + 1] = {};
     static bool s_stale[kWheelSlots + 1] = {};   // the engine's song is still the station before's
