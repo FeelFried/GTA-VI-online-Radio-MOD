@@ -21,7 +21,7 @@ if(MSVC)
     target_compile_definitions(gta6fm_decoders PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
-add_library(gta6-custom-radio MODULE src/plugin.cpp src/radio_engine.cpp src/tags.cpp src/wheel_probe.cpp src/text_hook.cpp src/song_hook.cpp src/overlay.cpp src/radio_volume_hook.cpp src/ds_pad.cpp src/youtube.cpp src/wheel_stations.cpp src/wheel_feed.cpp src/wheel_logo.cpp)
+add_library(gta6-custom-radio MODULE src/plugin.cpp src/radio_engine.cpp src/tags.cpp src/wheel_probe.cpp src/text_hook.cpp src/song_hook.cpp src/overlay.cpp src/radio_volume_hook.cpp src/ds_pad.cpp src/youtube.cpp src/wheel_stations.cpp src/wheel_feed.cpp src/wheel_logo.cpp src/logo_watch.cpp src/wheel_tray.cpp)
 target_link_libraries(gta6-custom-radio PRIVATE vise::sdk_cpp gta6fm_decoders winmm winhttp ole32 gdi32 user32 windowsapp windowscodecs oleaut32 d3d11 dxgi)
 target_compile_features(gta6-custom-radio PRIVATE cxx_std_20)
 target_compile_definitions(gta6-custom-radio PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)

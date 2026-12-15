@@ -5,6 +5,7 @@
 // 1.0.2.1 as the PC runners (larp, VODKA) map it, the same build the rest of this plugin uses.
 
 #include "wheel_stations.hpp"
+#include "logo_watch.hpp"
 
 #include <windows.h>
 
@@ -14,6 +15,7 @@
 #include <tuple>
 #include <atomic>
 #include <cstring>
+#include <cstdint>
 #include <iterator>
 #include <mutex>
 
@@ -25,6 +27,7 @@ namespace {
 
 std::atomic<uintptr_t> g_base{0};
 LogFn g_log = nullptr;
+bool g_logo_watch = false;   // the logo_watch test (logo_watch.hpp)
 FillFn g_fill = nullptr;
 std::atomic<int> g_inflight{0};
 
@@ -269,8 +272,11 @@ bool info_set(uint64_t manager, const std::vector<uint32_t>& ours,
     const uint64_t mine = allocate((all.size() + 1) * sizeof(Entry));
     if (!mine) return false;
     const uint16_t size = static_cast<uint16_t>(all.size());
-    return write_all(mine, all) && write(manager + INFO_TABLE, mine) &&
-           write_all(manager + INFO_COUNT, std::vector<uint16_t>{size, size});
+    const bool ok = write_all(mine, all) && write(manager + INFO_TABLE, mine) &&
+                    write_all(manager + INFO_COUNT, std::vector<uint16_t>{size, size});
+    if (g_logo_watch) WS_LOG("wheel: info table written: %u entries, %s", (unsigned)size, ok ? "ok" : "failed");
+    if (ok && g_logo_watch) fm::logo_watch(g_base.load(), manager, mine, size, g_log);
+    return ok;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -936,12 +942,24 @@ void settle()
         if (!shown(s) && in_use(*m, s)) heard.push_back(s);
     const size_t used = games.size() + heard.size();
     const size_t room = std::min(STATIONS_MAX > used ? STATIONS_MAX - used : 0, timer ? STATIONS_MAX : size_t{1});
-    uint32_t last = 0;
+    // The game sorts its radio list by a key: the station's order, plus 100'000 for a station off the
+    // wheel, plus 2'000'000 for one still locked (The Vault until its poster is scanned); the first
+    // "wheel count" stations of that list are the wheel. Ours go after the last station on the wheel
+    // and must stay below every key off it, or one of ours drops off the end and a locked one shows.
+    uint64_t last = 0, below = UINT64_MAX;
     for (uint64_t s : games)
-        if (const auto st = settings_of(s)) last = std::max(last, (*st)[SETTINGS_ORDER]);
+        if (const auto st = settings_of(s)) {
+            const uint64_t order = (*st)[SETTINGS_ORDER];
+            if (((*st)[0] & NOT_LISTED) == OFF_WHEEL) below = std::min(below, order + 100'000);
+            else if (((*st)[0] & NOT_FOUND) == HIDDEN) below = std::min(below, order + 2'000'000);
+            else last = std::max(last, order);
+        }
+    const size_t places = std::max<size_t>(1, std::min(g_listings.size(), room));
+    uint64_t step = ORDER_STEP;
+    if (below != UINT64_MAX && below > last && last + places * step >= below) step = std::max<uint64_t>(1, (below - last - 1) / (places + 1));
     std::vector<uint64_t> stations;
     for (size_t at = 0; at < g_listings.size() && at < room; ++at) {
-        const auto s = place(g_listings[at], games, timer, last + static_cast<uint32_t>(at + 1) * ORDER_STEP);
+        const auto s = place(g_listings[at], games, timer, static_cast<uint32_t>(last + (at + 1) * step));
         if (!s) break;
         stations.push_back(*s);
     }
@@ -1003,6 +1021,8 @@ bool install(uintptr_t game_base, LogFn log, FillFn fill, TextFn text)
     WS_LOG("wheel: game functions match this build: stations can be added");
     return true;
 }
+
+void set_logo_watch(bool on) { g_logo_watch = on; }
 
 bool installed() { return g_installed; }
 bool logo_loaded(uint64_t texture) { return g_installed && logo_is_loaded(texture); }
