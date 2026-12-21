@@ -23,7 +23,6 @@
 #include "ds_pad.hpp"
 #include "youtube.hpp"
 #include "wheel_stations.hpp"
-#include "logo_watch.hpp"
 #include "wheel_tray.hpp"
 #include "wheel_feed.hpp"
 #include "wheel_logo.hpp"
@@ -56,9 +55,11 @@ vise::Host g_host(nullptr);
 std::mutex g_log_mx;
 std::deque<std::string> g_log_queue;
 FILE* g_log_file = nullptr;
+bool g_log_on = true;   // radio.ini log=0: no radio.log and nothing to the host's log
 
 void logf(const char* fmt, ...)
 {
+    if (!g_log_on) return;
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
@@ -102,8 +103,7 @@ struct Config {
     float bar_x = 0.4350f, bar_y = 0.2850f, bar_w = 0.1220f, bar_h = 0.0055f, bar_text = 0.0250f;
     uint32_t bar_color = 0xFF8C00FF;                  // RRGGBBAA
     bool show_controls = true;                        // controls box in the bottom-left while the wheel is open
-    int logo_watch = 0;                               // test (log only): 1 = who reads the wheel's logo table, 2 = trace the logo tray
-    int tray_limit = 0;                               // test with logo_watch=2: raise the logo tray's limit (game: 30) to this
+    bool log = true;                                  // write radio.log (and the host's log)
     bool more_places = true;                          // widen the wheel's logo tray past the game's 30 (more than 8 places)
     int  button_names = 0;                            // 0 = from the controller in use, 1 = PlayStation, 2 = Xbox
     int  media_slider = 1;                            // which game volume slider is Media (radio)
@@ -163,9 +163,8 @@ const char kDefaultIni[] =
     "; 1 = more than 8 places: the wheel's logo tray is widened past the game's 30 stations (0 = the\n"
     ";     game's wheel as it is, 8 places of yours)\n"
     "more_places=1\n"
-    "\n"
-    "; test: 1 = write to radio.log which code of the game reads the wheel's logos (changes nothing)\n"
-    "logo_watch=0\n"
+    "; 1 = write what the mod does to radio.log (0 = no log)\n"
+    "log=1\n"
     "; button names on screen: auto (from the controller in use), playstation or xbox\n"
     "button_names=auto\n"
     ";\n"
@@ -354,8 +353,7 @@ Config load_config(const std::wstring& path)
             c.bar_color = col;
         }
         else if (k == "SHOW_CONTROLS") c.show_controls = atoi(v.c_str()) != 0;
-        else if (k == "LOGO_WATCH") c.logo_watch = atoi(v.c_str());
-        else if (k == "TRAY_LIMIT") c.tray_limit = atoi(v.c_str());
+        else if (k == "LOG") c.log = atoi(v.c_str()) != 0;
         else if (k == "MORE_PLACES") c.more_places = atoi(v.c_str()) != 0;
         else if (k == "BUTTON_NAMES") {
             const std::string u = upper(trim(v));
@@ -786,6 +784,7 @@ uint32_t slot_hash(int slot) { return ws::name_hash("customradio:slot" + std::to
 struct WheelLogo {
     int state = 0;          // 0 = to do, 1 = loaded, 2 = failed
     uint64_t texture = 0;
+    int reloads = 0;        // times the game let go of it (a save loaded) and it was loaded again
 };
 std::map<std::wstring, WheelLogo> g_wheel_logos;   // by picture path
 
@@ -794,7 +793,18 @@ uint64_t wheel_logo_of(int engine_station)
     const int i = engine_station - (int)g_radio_base;
     if (i < 0 || i >= (int)g_radio_logo.size() || g_radio_logo[i].empty()) return 0;
     const auto it = g_wheel_logos.find(g_radio_logo[i]);
-    return it != g_wheel_logos.end() && it->second.state == 1 ? it->second.texture : 0;
+    if (it == g_wheel_logos.end() || it->second.state != 1) return 0;
+    WheelLogo& l = it->second;
+    // Loading a save throws away the texture pools the game loaded for us: the logo is loaded again
+    // (until then the station shows a game station's logo).
+    if (ws::installed() && !ws::logo_loaded(l.texture)) {
+        if (l.reloads >= 50) return 0;
+        ++l.reloads;
+        logf("wheel: the game let go of logo %s (a save loaded?): loading it again", narrow(g_radio_logo[i]).c_str());
+        l.state = 0;
+        return 0;
+    }
+    return l.texture;
 }
 
 // Makes and loads the next logo still to do (true if it did one).
@@ -917,10 +927,7 @@ void update_wheel_stations(double dt)
         if (tried) return;
         tried = true;
         if (!fm::text_hook_ready()) logf("wheel: no text hook: the stations will have no names");
-        ws::set_logo_watch(g_cfg.logo_watch == 1);
-        if (g_cfg.logo_watch == 2) fm::tray_trace(reinterpret_cast<uintptr_t>(base), &logf, (uint32_t)std::max(0, g_cfg.tray_limit));
-        if (g_cfg.logo_watch) logf("wheel: logo_watch test %d on", g_cfg.logo_watch);
-        if (g_cfg.more_places && g_cfg.logo_watch != 2 &&
+        if (g_cfg.more_places &&
             fm::wheel_tray_widen(reinterpret_cast<uintptr_t>(base), (uint8_t)std::min(255, kWheelSlots + 22 + 10), &logf))
             g_places_max = kWheelSlots;
         if (!ws::install(reinterpret_cast<uintptr_t>(base), &logf, &wheel_station_fill, &fm::text_hook_set_label)) {
@@ -1241,8 +1248,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     CreateDirectoryW(dir.c_str(), nullptr);
     write_text_if_missing(dir + L"\\radio.ini", kDefaultIni);
     add_missing_ini_keys(dir + L"\\radio.ini");
-    g_log_file = _wfopen((dir + L"\\radio.log").c_str(), L"w");
     g_cfg = load_config(dir + L"\\radio.ini");
+    g_log_on = g_cfg.log;
+    if (g_log_on) g_log_file = _wfopen((dir + L"\\radio.log").c_str(), L"w");
+    else DeleteFileW((dir + L"\\radio.log").c_str());   // no old log left looking current
 
     g_data_dir = dir;
     write_text_if_missing(dir + L"\\radio_stations.txt", kDefaultRadios);
