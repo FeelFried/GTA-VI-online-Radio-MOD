@@ -5,7 +5,6 @@
 // 1.0.2.1 as the PC runners (larp, VODKA) map it, the same build the rest of this plugin uses.
 
 #include "wheel_stations.hpp"
-#include "logo_watch.hpp"
 
 #include <windows.h>
 
@@ -27,7 +26,6 @@ namespace {
 
 std::atomic<uintptr_t> g_base{0};
 LogFn g_log = nullptr;
-bool g_logo_watch = false;   // the logo_watch test (logo_watch.hpp)
 FillFn g_fill = nullptr;
 std::atomic<int> g_inflight{0};
 
@@ -274,8 +272,6 @@ bool info_set(uint64_t manager, const std::vector<uint32_t>& ours,
     const uint16_t size = static_cast<uint16_t>(all.size());
     const bool ok = write_all(mine, all) && write(manager + INFO_TABLE, mine) &&
                     write_all(manager + INFO_COUNT, std::vector<uint16_t>{size, size});
-    if (g_logo_watch) WS_LOG("wheel: info table written: %u entries, %s", (unsigned)size, ok ? "ok" : "failed");
-    if (ok && g_logo_watch) fm::logo_watch(g_base.load(), manager, mine, size, g_log);
     return ok;
 }
 
@@ -1022,7 +1018,6 @@ bool install(uintptr_t game_base, LogFn log, FillFn fill, TextFn text)
     return true;
 }
 
-void set_logo_watch(bool on) { g_logo_watch = on; }
 
 bool installed() { return g_installed; }
 bool logo_loaded(uint64_t texture) { return g_installed && logo_is_loaded(texture); }
